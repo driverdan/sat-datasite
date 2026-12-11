@@ -11,7 +11,7 @@ import pytest
 from PIL import Image
 
 from sat_datasite import db
-from sat_datasite.derivatives import Job, make_derivatives
+from sat_datasite.derivatives import Job, _lut_palette, _resized, colorize, make_derivatives
 from sat_datasite.ingest import (
     InlineExecutor,
     Ingestor,
@@ -19,6 +19,7 @@ from sat_datasite.ingest import (
     ingest_health,
     process_pool_factory,
 )
+from sat_datasite.naming import lut_path
 from tests.conftest import NOW, OLD_MTIME, make_settings, write_png, write_truncated_png
 
 FD10 = ("GOES-19", "Full Disk", "2026-12-11_10-00-20")
@@ -45,8 +46,10 @@ def process_all(ing):
 # ------------------------------------------------------------------ 5.1 derivatives
 
 
-def _job(tmp_path, src, thumb=400, display=2048):
-    return Job(1, str(src), os.stat(src).st_mtime_ns, str(tmp_path / "out"), "k", thumb, display)
+def _job(tmp_path, src, thumb=400, display=2048, lut=None):
+    return Job(
+        1, str(src), os.stat(src).st_mtime_ns, str(tmp_path / "out"), "k", thumb, display, lut
+    )
 
 
 def test_large_source_downscaled_and_untouched(tmp_path):
@@ -82,6 +85,81 @@ def test_derivative_paths_are_versioned(tmp_path):
     assert str(job.src_mtime_ns) in Path(res.paths["thumb"]).name
 
 
+TPW_LUT = str(lut_path("tpw"))
+
+
+def _data_field(path, size=(3000, 3000), value=200, box=(1000, 500, 2500, 2500)):
+    """An L image that is 0 (no data) everywhere except a block of ``value``."""
+    im = Image.new("L", size, 0)
+    im.paste(value, box)
+    im.save(path, format="PNG")
+    return path
+
+
+def _max_dev(im, color, min_alpha=128):
+    return max(
+        (
+            max(abs(px[k] - color[k]) for k in range(3))
+            for px in im.get_flattened_data()
+            if px[3] >= min_alpha
+        ),
+        default=0,
+    )
+
+
+def test_derived_product_colorized_rgba(tmp_path):
+    src = _data_field(tmp_path / "tpw.png")
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()
+    res = make_derivatives(_job(tmp_path, src, lut=TPW_LUT))
+    c200 = tuple(_lut_palette(TPW_LUT)[800:803])
+    for variant in ("thumb", "display"):
+        im = Image.open(res.paths[variant])
+        assert im.mode == "RGBA"
+        im = im.convert("RGBA")
+        assert im.getpixel((0, 0))[3] == 0  # source 0 -> fully transparent
+        cx, cy = im.width * 6 // 10, im.height // 2
+        assert im.getpixel((cx, cy))[3] == 255
+        assert _max_dev(Image.new("RGBA", (1, 1), im.getpixel((cx, cy))), c200) <= 16  # lossy WebP
+    assert hashlib.sha256(src.read_bytes()).hexdigest() == digest
+
+
+def test_colorize_before_resize_never_blends_values(tmp_path):
+    """The resampled (pre-encoding) image only holds the LUT color for 200, within rounding."""
+    src = Image.open(_data_field(tmp_path / "tpw.png"))
+    palette = _lut_palette(TPW_LUT)
+    c200, c100 = tuple(palette[800:803]), tuple(palette[400:403])
+    for size in (400, 2048):
+        im = _resized(colorize(src, TPW_LUT), size, Image.Resampling.BOX)
+        assert _max_dev(im, c200) <= 3
+        assert im.getpixel((0, 0))[3] == 0
+        assert not any(
+            px[3] >= 128 and max(abs(px[k] - c100[k]) for k in range(3)) <= 3
+            for px in im.get_flattened_data()
+        )
+
+
+def test_written_derivatives_have_no_intermediate_colors(tmp_path):
+    src = _data_field(tmp_path / "tpw.png")
+    res = make_derivatives(_job(tmp_path, src, lut=TPW_LUT))
+    c100 = tuple(_lut_palette(TPW_LUT)[400:403])
+    for p in res.paths.values():
+        im = Image.open(p).convert("RGBA")
+        nearest = min(
+            max(abs(px[k] - c100[k]) for k in range(3))
+            for px in im.get_flattened_data()
+            if px[3] >= 128
+        )
+        assert nearest > 50  # no half-opaque pixel anywhere near the color for value 100
+
+
+def test_derived_without_lut_is_grayscale(tmp_path):
+    src = _data_field(tmp_path / "xyz.png", size=(600, 600), box=(100, 100, 400, 400))
+    res = make_derivatives(_job(tmp_path, src))
+    for p in res.paths.values():
+        im = Image.open(p).convert("RGB")
+        assert all(r == g == b for r, g, b in im.get_flattened_data())
+
+
 # ------------------------------------------------------------------ 5.2 decode errors
 
 
@@ -94,7 +172,7 @@ def test_corrupt_file_backoff_and_cap(settings):
     assert (r["status"], r["attempts"]) == ("error", 1)
     assert r["next_attempt_at"] == pytest.approx(NOW + 60)
     ready = ing.conn.execute("SELECT COUNT(*) FROM products WHERE status='ready'").fetchone()[0]
-    assert ready == 9  # everything else ingested normally
+    assert ready == 12  # everything else ingested normally
 
     now[0] = NOW + 30
     assert ing.fill() == 0  # not retried before backoff expires
@@ -214,10 +292,31 @@ def test_missing_sector_dir_keeps_rows(settings, tree):
     ing.close()
 
 
+def test_missing_l2_root_keeps_derived_rows(settings, tree, caplog):
+    ing = _ready_all(settings)
+    derived_files = [
+        r[0]
+        for r in ing.conn.execute(
+            "SELECT thumb_relpath FROM products WHERE kind = 'derived' AND thumb_relpath IS NOT NULL"
+        )
+    ]
+    assert len(derived_files) == 3
+    shutil.rmtree(tree.l2)
+    (tree.scan("GOES-18", "Full Disk", "2026-12-11_09-50-21") / "G18_13_20261211T095021Z.png").unlink()
+    with caplog.at_level(logging.WARNING):
+        stats = ing.walk_and_index()
+    assert stats.removed == 1  # the imagery file
+    keys = {r[0] for r in ing.conn.execute("SELECT key FROM products WHERE kind = 'derived'")}
+    assert keys == {"tpw", "acha", "xyz"}
+    assert all((settings.cache_dir / f).exists() for f in derived_files)
+    assert "L2/ is missing or unreadable" in caplog.text
+    ing.close()
+
+
 def test_delete_guard_blocks_large_removal(tmp_path, tree, caplog):
     settings = make_settings(tmp_path, tree.root, delete_guard_fraction=0.1)
     ing = _ready_all(settings)
-    shutil.rmtree(tree.scan(*FD11))  # 3 of 10 products = 30% > 10%
+    shutil.rmtree(tree.scan(*FD11))  # 3 of 13 products = 23% > 10%
     with caplog.at_level(logging.WARNING):
         stats = ing.walk_and_index()
     assert stats.removed == 0 and stats.removal_skipped == 3
@@ -261,7 +360,7 @@ def test_real_process_pool(settings):
     ing = Ingestor(settings, clock=lambda: NOW, executor_factory=process_pool_factory)
     ing.run_once()
     conn = db.connect(settings.db_path)
-    assert conn.execute("SELECT COUNT(*) FROM products WHERE status='ready'").fetchone()[0] == 9
+    assert conn.execute("SELECT COUNT(*) FROM products WHERE status='ready'").fetchone()[0] == 12
 
 
 # ------------------------------------------------------------------ 5.6 crash + shutdown

@@ -4,7 +4,7 @@
 {% for e in entries %}
   {% set r = e.row %}
   <article class="card" data-sector="{{ r.sat_slug }}/{{ r.sector_slug }}">
-    <a href="{{ scan_url(r, r.key) }}">
+    <a href="{{ image_page_url(r) }}">
       <img src="{{ image_url(r, 'thumb') }}" alt="{{ r.satellite }} {{ r.sector }}, {{ r.display_name }}">
     </a>
     <div class="caption">

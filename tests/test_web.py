@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 from sat_datasite import db
 from sat_datasite.ingest import InlineExecutor, Ingestor
 from sat_datasite.status import ReceiverStatus
+from sat_datasite.web import urls
 from sat_datasite.web.app import create_app
 from tests.conftest import NOW, OLD_MTIME, make_settings, write_png
 
@@ -102,13 +103,15 @@ def test_outdated_version_redirects(client):
 @pytest.mark.parametrize(
     "path",
     [
-        "/img/goes-17/full-disk/20261211T100020Z/band-13/thumb.1.webp",
-        "/img/goes-19/nowhere/20261211T100020Z/band-13/thumb.1.webp",
-        "/img/goes-19/full-disk/20261211T999999Z/band-13/thumb.1.webp",
-        "/img/goes-19/full-disk/20261211T100020Z/band-99/thumb.1.webp",
-        "/img/goes-19/full-disk/20261211T100020Z/band-13/huge.1.webp",
-        "/img/goes-19/full-disk/20261211T100020Z/band-13/..%2F..%2Fetc%2Fpasswd",
-        "/img/goes-19/full-disk/20261211T102020Z/band-13/thumb.1.webp",  # corrupt: not visible
+        "/img/goes-17/full-disk/band-13/20261211T100020Z/thumb.1.webp",
+        "/img/goes-19/nowhere/band-13/20261211T100020Z/thumb.1.webp",
+        "/img/goes-19/full-disk/band-13/20261211T999999Z/thumb.1.webp",
+        "/img/goes-19/full-disk/band-99/20261211T100020Z/thumb.1.webp",
+        "/img/goes-19/full-disk/band-13/20261211T100020Z/huge.1.webp",
+        "/img/goes-19/full-disk/band-13/20261211T100020Z/..%2F..%2Fetc%2Fpasswd",
+        "/img/goes-19/full-disk/band-13/20261211T102020Z/thumb.1.webp",  # corrupt: not visible
+        "/img/goes-19/full-disk/tpw/20261211T101020Z/thumb.1.webp",  # no TPW at that time
+        "/img/goes-19/full-disk/20261211T100020Z/band-13/thumb.1.webp",  # old segment order
     ],
 )
 def test_unknown_images_404(client, path):
@@ -117,12 +120,39 @@ def test_unknown_images_404(client, path):
 
 def test_symlink_escaping_data_root_404(client):
     conn = db.connect(client.app.state.settings.db_path)
-    row = db.get_product(conn, "goes-19", "full-disk", "2026-12-11T10:30:20Z", "band-14")
+    row = db.get_product(conn, "goes-19", "full-disk", "band-14", "2026-12-11T10:30:20Z")
     assert row is not None  # indexed and ready, but its file lives outside the data root
     r = client.get(
-        f"/img/goes-19/full-disk/20261211T103020Z/band-14/original.{row['src_mtime_ns']}.png"
+        f"/img/goes-19/full-disk/band-14/20261211T103020Z/original.{row['src_mtime_ns']}.png"
     )
     assert r.status_code == 404
+
+
+def test_derived_original_is_grayscale_source(client, tree):
+    conn = db.connect(client.app.state.settings.db_path)
+    row = db.get_product(conn, "goes-19", "full-disk", "tpw", "2026-12-11T10:00:20Z")
+    r = client.get(urls.image_url(row, "original"))
+    assert r.status_code == 200
+    src = tree.l2_scan("GOES-19", "Full Disk", "2026-12-11_10-00-20") / "G19_TPW_20261211T100020Z.png"
+    assert r.content == src.read_bytes()
+    assert client.get(urls.image_url(row, "display")).status_code == 200
+
+
+def test_url_builders_product_first():
+    row = {
+        "sat_slug": "goes-19",
+        "sector_slug": "full-disk",
+        "key": "tpw",
+        "start_time": "2026-12-11T10:00:20Z",
+        "src_mtime_ns": 42,
+    }
+    assert urls.image_url(row, "display") == "/img/goes-19/full-disk/tpw/20261211T100020Z/display.42.webp"
+    assert urls.image_url(row, "original") == "/img/goes-19/full-disk/tpw/20261211T100020Z/original.42.png"
+    assert urls.image_page_url(row) == "/goes-19/full-disk/tpw/20261211T100020Z/"
+    assert urls.product_url(row) == "/goes-19/full-disk/tpw/"
+    assert urls.product_url(row, date="2026-12-11", page=2) == "/goes-19/full-disk/tpw/?date=2026-12-11&page=2"
+    assert urls.product_url(row, "band-13") == "/goes-19/full-disk/band-13/"
+    assert urls.sector_url(row) == "/goes-19/full-disk/"
 
 
 def test_rewritten_source_changes_url(client, settings, tree):
@@ -162,30 +192,76 @@ def test_overview_prefers_default_product_over_newest_scan(client, settings, tre
 
 def test_overview_refresh_partial_shows_newer_image(client, settings, tree):
     first = client.get("/partials/overview").text
-    assert "20261211T100020Z/abi-false-color" in first
+    assert "abi-false-color/20261211T100020Z" in first
     s = tree.scan("GOES-19", "Full Disk", "2026-12-11_11-00-20")
     write_png(s / "abi_ABI_False_Color.png", mode="RGBA")
     ingest(settings)
     second = client.get("/partials/overview").text
-    assert "20261211T110020Z/abi-false-color" in second
+    assert "abi-false-color/20261211T110020Z" in second
     assert 'hx-trigger="every 60s"' in client.get("/").text
 
 
-# ------------------------------------------------------------------ 6.4 detail
+def test_overview_links_resolve(client):
+    r = client.get("/")
+    card = re.search(r'data-sector="goes-19/full-disk">\s*<a href="([^"]+)"', r.text).group(1)
+    assert card == "/goes-19/full-disk/abi-false-color/20261211T100020Z/"
+    assert client.get(card).status_code == 200
+    assert client.get("/goes-19/full-disk/").status_code == 200
+    assert '<a href="/goes-19/full-disk/">' in r.text  # status panel and sector heading
 
 
-def test_switch_product(client):
-    r = client.get("/goes-19/full-disk/20261211T100020Z/?product=band-13")
+# ------------------------------------------------------------------ product image page
+
+
+def test_image_page(client):
+    r = client.get("/goes-19/full-disk/band-13/20261211T100020Z/")
     assert r.status_code == 200
     assert "Band 13" in r.text
-    assert "/band-13/display." in r.text
+    assert "2026-12-11 10:00:20 UTC" in r.text
+    assert "/img/goes-19/full-disk/band-13/20261211T100020Z/display." in r.text
     assert "Clean IR Longwave (10.3 µm)" in r.text
-    assert "/band-13/original." in r.text  # full-resolution link
+    assert "/band-13/20261211T100020Z/original." in r.text  # full-resolution link
+    assert "color-scale" not in r.text
 
 
-def test_detail_unknown_scan_404(client):
-    assert client.get("/goes-19/full-disk/20261211T235959Z/").status_code == 404
-    assert client.get("/goes-19/full-disk/garbage/").status_code == 404
+def test_image_page_unknown_404(client):
+    assert client.get("/goes-19/full-disk/band-13/20261211T235959Z/").status_code == 404
+    assert client.get("/goes-19/full-disk/band-13/garbage/").status_code == 404
+    assert client.get("/goes-19/full-disk/tpw/20261211T101020Z/").status_code == 404
+    assert client.get("/goes-19/nowhere/band-13/20261211T100020Z/").status_code == 404
+
+
+def _switch_links(html):
+    """product key -> (href, other-time label or None) from the product switcher."""
+    out = {}
+    for li in re.findall(r'<li[^>]*data-product="[^"]+"[^>]*>.*?</li>', html, re.S):
+        key = re.search(r'data-product="([^"]+)"', li).group(1)
+        href = re.search(r'<a href="([^"]+)"', li).group(1)
+        label = re.search(r'class="other-time"[^>]*>([^<]+)<', li)
+        out[key] = (href, label.group(1) if label else None)
+    return out
+
+
+def test_switcher_goes_to_nearest_time(client):
+    html = client.get("/goes-19/full-disk/band-13/20261211T100020Z/").text
+    links = _switch_links(html)
+    assert links["tpw"] == ("/goes-19/full-disk/tpw/20261211T100020Z/", None)  # same time
+    assert links["acha"] == ("/goes-19/full-disk/acha/20261211T104020Z/", "10:40 UTC")
+    assert links["band-2"] == ("/goes-19/full-disk/band-2/20261211T101020Z/", "10:10 UTC")
+    order = list(links)
+    assert order.index("band-13") < order.index("abi-false-color") < order.index("acha")
+    for heading in ("<h2>Bands</h2>", "<h2>Composites</h2>", "<h2>Derived</h2>"):
+        assert heading in html
+    assert client.get(links["acha"][0]).status_code == 200
+
+
+def test_color_scale_for_derived_only(client):
+    r = client.get("/goes-19/full-disk/tpw/20261211T100020Z/")
+    assert r.status_code == 200
+    assert 'src="/static/lut/tpw.png"' in r.text
+    assert client.get("/static/lut/tpw.png").status_code == 200
+    xyz = client.get("/goes-19/full-disk/xyz/20261211T104020Z/")
+    assert xyz.status_code == 200 and "color-scale" not in xyz.text  # no LUT for XYZ
 
 
 @pytest.fixture
@@ -202,50 +278,76 @@ def meso_client(tmp_path, tree):
         yield c
 
 
-def test_navigate_past_partial_scan(meso_client):
-    r = meso_client.get("/goes-19/mesoscale-1/20261211T100225Z/?product=band-13")
+def test_navigate_older_skips_other_products(meso_client):
+    r = meso_client.get("/goes-19/mesoscale-1/band-13/20261211T100225Z/")
     older = re.search(r'class="older" href="([^"]+)"', r.text).group(1)
-    assert older == "/goes-19/mesoscale-1/20261211T100025Z/?product=band-13"
+    assert older == "/goes-19/mesoscale-1/band-13/20261211T100025Z/"
     r2 = meso_client.get(older)
     assert r2.status_code == 200
     assert 'class="selected"' in r2.text and "Band 13" in r2.text
 
 
-def test_oldest_scan_has_no_older_link(meso_client):
-    r = meso_client.get("/goes-19/mesoscale-1/20261211T100025Z/?product=band-13")
+def test_oldest_image_has_no_older_link(meso_client):
+    r = meso_client.get("/goes-19/mesoscale-1/band-13/20261211T100025Z/")
     assert 'class="older"' not in r.text
-    assert "no older scan with this product" in r.text
+    assert "no older Band 13 image" in r.text
 
 
-# ------------------------------------------------------------------ 6.5 history
+def test_derived_navigation_crosses_scan_dirs(client, settings, tree):
+    s = tree.l2_scan("GOES-19", "Full Disk", "2026-12-11_10-50-20")
+    write_png(s / "G19_TPW_20261211T105020Z.png")
+    ingest(settings)
+    r = client.get("/goes-19/full-disk/tpw/20261211T105020Z/")
+    older = re.search(r'class="older" href="([^"]+)"', r.text).group(1)
+    assert older == "/goes-19/full-disk/tpw/20261211T100020Z/"  # skips ACHA-only 10:40
 
 
-def test_browse_by_date(client, settings, tree):
+# ------------------------------------------------------------------ sector index + history
+
+
+def test_sector_index_grouped(client):
+    r = client.get("/goes-19/full-disk/")
+    assert r.status_code == 200
+    text = r.text
+    assert text.index("<h2>Bands</h2>") < text.index("<h2>Composites</h2>") < text.index("<h2>Derived</h2>")
+    for key in ("band-2", "band-13", "abi-false-color", "tpw", "acha", "xyz"):
+        assert f'data-product="{key}"' in text
+    assert 'href="/goes-19/full-disk/tpw/"' in text  # history link
+    assert 'href="/goes-19/full-disk/tpw/20261211T100020Z/"' in text  # newest image
+    for src in img_srcs(text):
+        assert client.get(src).status_code == 200
+
+
+def test_sector_index_unknown_404(client):
+    assert client.get("/goes-19/nowhere/").status_code == 404
+
+
+def test_product_history_lists_only_that_product(client):
+    r = client.get("/goes-19/full-disk/tpw/")
+    assert r.status_code == 200
+    srcs = img_srcs(r.text)
+    assert srcs and all("/img/goes-19/full-disk/tpw/" in s for s in srcs)
+
+
+def test_product_history_by_date(client, settings, tree):
     write_png(
         tree.scan("GOES-19", "Full Disk", "2026-12-10_23-50-20") / "G19_13_20261210T235020Z.png"
     )
     ingest(settings)
-    r = client.get("/goes-19/full-disk/?date=2026-12-10")
+    r = client.get("/goes-19/full-disk/band-13/?date=2026-12-10")
     assert r.status_code == 200
-    times = re.findall(r'<time datetime="([^"]+)"', r.text)
-    assert times == ["2026-12-10T23:50:20Z"]
-    all_dates = re.findall(r'<time datetime="([^"]+)"', client.get("/goes-19/full-disk/").text)
-    assert all_dates == sorted(all_dates, reverse=True)
-    assert client.get("/goes-19/full-disk/?date=nope").status_code == 422
+    assert re.findall(r'<time datetime="([^"]+)"', r.text) == ["2026-12-10T23:50:20Z"]
+    all_dates = re.findall(r'<time datetime="([^"]+)"', client.get("/goes-19/full-disk/band-13/").text)
+    assert all_dates == sorted(all_dates, reverse=True) and len(all_dates) == 2
+    assert client.get("/goes-19/full-disk/band-13/?date=nope").status_code == 422
 
 
-def test_filter_by_product(client):
-    r = client.get("/goes-19/full-disk/?product=band-7")
-    times = re.findall(r'<time datetime="([^"]+)"', r.text)
-    assert times == ["2026-12-11T10:10:20Z"]
-    assert all("/band-7/thumb." in s for s in img_srcs(r.text))
+def test_product_history_unknown_404(client):
+    assert client.get("/goes-19/full-disk/band-99/").status_code == 404
+    assert client.get("/goes-19/nowhere/band-13/").status_code == 404
 
 
-def test_history_unknown_sector_404(client):
-    assert client.get("/goes-19/nowhere/").status_code == 404
-
-
-# ------------------------------------------------------------------ 6.6 JSON API
+# ------------------------------------------------------------------ JSON API
 
 
 def test_api_shapes(client):
@@ -257,29 +359,45 @@ def test_api_shapes(client):
     }
     for i in latest:
         assert set(i["product"]["urls"]) == {"thumb", "display", "original"}
-    scans = client.get("/api/goes-19/full-disk/scans").json()
-    assert scans["page"] == 1 and scans["has_more"] is False
-    assert [s["scan_time"] for s in scans["items"]] == sorted(
-        (s["scan_time"] for s in scans["items"]), reverse=True
-    )
-    filtered = client.get("/api/goes-19/full-disk/scans?product=band-7").json()["items"]
-    assert [s["scan_time"] for s in filtered] == ["2026-12-11T10:10:20Z"]
-    scan = client.get("/api/goes-19/full-disk/20261211T101020Z").json()
-    assert [p["key"] for p in scan["products"]] == [
-        "band-2",
-        "band-7",
-        "clean-longwave-ir-transparent",
-    ]
-    for body in (latest, scans, scan):
+        assert client.get(i["page_url"]).status_code == 200
+
+    prods = client.get("/api/goes-19/full-disk/products").json()
+    keys = [p["key"] for p in prods["products"]]
+    assert keys[:2] == ["band-2", "band-7"] and keys[-3:] == ["acha", "tpw", "xyz"]
+    tpw = next(p for p in prods["products"] if p["key"] == "tpw")
+    assert tpw["kind"] == "derived" and tpw["description"] == "Total Precipitable Water"
+    assert tpw["history_url"] == "/goes-19/full-disk/tpw/"
+    assert tpw["newest"]["scan_time"] == "2026-12-11T10:00:20Z"
+
+    hist = client.get("/api/goes-19/full-disk/products/band-13").json()
+    assert hist["page"] == 1 and hist["has_more"] is False
+    assert [i["scan_time"] for i in hist["items"]] == ["2026-12-11T10:00:20Z"]
+    assert hist["product"]["name"] == "Band 13"
+    assert client.get("/api/goes-19/full-disk/products/band-13?date=2026-12-12").json()["items"] == []
+    assert client.get("/api/goes-19/full-disk/products/band-99").status_code == 404
+
+    at = client.get("/api/goes-19/full-disk/times/20261211T100020Z").json()
+    assert [p["key"] for p in at["products"]] == ["band-13", "abi-false-color", "tpw"]
+    assert client.get("/api/goes-19/full-disk/times/20261211T235959Z").status_code == 404
+
+    for body in (latest, prods, hist, at):
         text = str(body)
         assert "product_id" not in text and "scan_id" not in text
 
 
+def test_old_routes_are_gone(client):
+    assert client.get("/goes-19/full-disk/20261211T100020Z/").status_code == 404
+    assert client.get("/api/goes-19/full-disk/scans").status_code == 404
+    assert client.get("/api/goes-19/full-disk/20261211T100020Z").status_code == 404
+
+
 def test_urls_stable_after_rebuild(client, settings):
-    before = client.get("/api/goes-19/full-disk/scans").json()
+    paths = ["/api/goes-19/full-disk/products", "/api/goes-19/full-disk/products/tpw"]
+    before = [client.get(p).json() for p in paths]
     shutil.rmtree(settings.cache_dir)
     ingest(settings)
-    after = client.get("/api/goes-19/full-disk/scans").json()
+    after = [client.get(p).json() for p in paths]
     assert before == after
-    for item in after["items"]:
+    for item in after[1]["items"]:
         assert client.get(item["page_url"]).status_code == 200
+        assert client.get(item["urls"]["thumb"]).status_code == 200

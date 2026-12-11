@@ -7,6 +7,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .naming import parse_iso
+
 BUSY_TIMEOUT_MS = 5000
 
 # Numbered migrations. Never edit an applied step; append a new one.
@@ -166,6 +168,12 @@ SCAN_COLUMNS = """
     s.id AS scan_id, s.satellite, s.sector, s.sat_slug, s.sector_slug, s.start_time
 """
 
+# Display order of products everywhere: bands by number, composites by name, derived by code.
+KIND_RANK = "CASE p.kind WHEN 'band' THEN 0 WHEN 'composite' THEN 1 ELSE 2 END"
+PRODUCT_ORDER = f"{KIND_RANK}, p.band, p.display_name"
+# Overview fallback at equal time: composites, then bands, then derived (imagery first).
+FALLBACK_ORDER = "CASE p.kind WHEN 'composite' THEN 0 WHEN 'band' THEN 1 ELSE 2 END, p.key"
+
 
 @dataclass(frozen=True)
 class SectorRef:
@@ -218,7 +226,7 @@ def newest_any_product(conn: sqlite3.Connection, satellite: str, sector: str) ->
         SELECT {SCAN_COLUMNS}, {PRODUCT_COLUMNS}
         FROM products p JOIN scans s ON s.id = p.scan_id
         WHERE s.satellite = ? AND s.sector = ? AND {VISIBLE}
-        ORDER BY s.start_time DESC, p.kind DESC, p.key LIMIT 1
+        ORDER BY s.start_time DESC, {FALLBACK_ORDER} LIMIT 1
         """,
         (satellite, sector),
     ).fetchone()
@@ -245,125 +253,136 @@ def latest_default_images(
     return result
 
 
-def pick_product_key(available: list[str], default_keys: list[str]) -> str | None:
-    for key in default_keys:
-        if key in available:
-            return key
-    return sorted(available)[0] if available else None
-
-
-def list_scans(
-    conn: sqlite3.Connection,
-    satellite: str,
-    sector: str,
-    *,
-    date: str | None = None,
-    product: str | None = None,
-    limit: int = 48,
-    offset: int = 0,
-) -> list[sqlite3.Row]:
-    """Visible scans newest-first; ``date`` is ``YYYY-MM-DD`` (UTC); ``product`` filters by key."""
-    where = ["s.satellite = ?", "s.sector = ?"]
-    params: list = [satellite, sector]
-    if date:
-        where.append("substr(s.start_time, 1, 10) = ?")
-        params.append(date)
-    if product:
-        where.append(
-            f"EXISTS (SELECT 1 FROM products p WHERE p.scan_id = s.id AND p.key = ? AND {VISIBLE})"
-        )
-        params.append(product)
-    else:
-        where.append(f"EXISTS (SELECT 1 FROM products p WHERE p.scan_id = s.id AND {VISIBLE})")
-    params += [limit, offset]
-    return conn.execute(
-        f"""
-        SELECT {SCAN_COLUMNS} FROM scans s
-        WHERE {' AND '.join(where)}
-        ORDER BY s.start_time DESC LIMIT ? OFFSET ?
-        """,
-        params,
-    ).fetchall()
-
-
-def get_scan(
-    conn: sqlite3.Connection, sat_slug: str, sector_slug: str, start_time: str
-) -> sqlite3.Row | None:
-    return conn.execute(
-        f"""
-        SELECT {SCAN_COLUMNS} FROM scans s
-        WHERE s.sat_slug = ? AND s.sector_slug = ? AND s.start_time = ?
-          AND EXISTS (SELECT 1 FROM products p WHERE p.scan_id = s.id AND {VISIBLE})
-        """,
-        (sat_slug, sector_slug, start_time),
-    ).fetchone()
-
-
-def scan_products(conn: sqlite3.Connection, scan_id: int) -> list[sqlite3.Row]:
-    """Visible products of a scan: bands by number, then composites by name."""
-    return conn.execute(
-        f"""
-        SELECT {PRODUCT_COLUMNS} FROM products p
-        WHERE p.scan_id = ? AND {VISIBLE}
-        ORDER BY p.kind = 'composite', p.band, p.display_name
-        """,
-        (scan_id,),
-    ).fetchall()
-
-
-def products_for_scans(
-    conn: sqlite3.Connection, scan_ids: list[int]
-) -> dict[int, list[sqlite3.Row]]:
-    if not scan_ids:
-        return {}
-    marks = ",".join("?" * len(scan_ids))
-    rows = conn.execute(
-        f"""
-        SELECT p.scan_id, {PRODUCT_COLUMNS} FROM products p
-        WHERE p.scan_id IN ({marks}) AND {VISIBLE}
-        """,
-        scan_ids,
-    ).fetchall()
-    out: dict[int, list[sqlite3.Row]] = {}
-    for r in rows:
-        out.setdefault(r["scan_id"], []).append(r)
-    return out
-
-
-def neighbor_scan(
-    conn: sqlite3.Connection,
-    satellite: str,
-    sector: str,
-    start_time: str,
-    key: str,
-    direction: str,
-) -> sqlite3.Row | None:
-    """Nearest older (``direction='older'``) or newer scan containing visible product ``key``."""
-    op, order = ("<", "DESC") if direction == "older" else (">", "ASC")
-    return conn.execute(
-        f"""
-        SELECT {SCAN_COLUMNS} FROM scans s
-        WHERE s.satellite = ? AND s.sector = ? AND s.start_time {op} ?
-          AND EXISTS (SELECT 1 FROM products p WHERE p.scan_id = s.id AND p.key = ? AND {VISIBLE})
-        ORDER BY s.start_time {order} LIMIT 1
-        """,
-        (satellite, sector, start_time, key),
-    ).fetchone()
-
-
 def get_product(
-    conn: sqlite3.Connection, sat_slug: str, sector_slug: str, start_time: str, key: str
+    conn: sqlite3.Connection, sat_slug: str, sector_slug: str, key: str, start_time: str
 ) -> sqlite3.Row | None:
-    """A visible product by natural key."""
+    """A visible product by natural key (order follows the URL: product, then time)."""
     return conn.execute(
         f"""
         SELECT {SCAN_COLUMNS}, {PRODUCT_COLUMNS}
         FROM products p JOIN scans s ON s.id = p.scan_id
-        WHERE s.sat_slug = ? AND s.sector_slug = ? AND s.start_time = ? AND p.key = ?
+        WHERE s.sat_slug = ? AND s.sector_slug = ? AND p.key = ? AND s.start_time = ?
           AND {VISIBLE}
+        ORDER BY {PRODUCT_ORDER}, p.id LIMIT 1
         """,
-        (sat_slug, sector_slug, start_time, key),
+        (sat_slug, sector_slug, key, start_time),
     ).fetchone()
+
+
+def list_product_images(
+    conn: sqlite3.Connection,
+    satellite: str,
+    sector: str,
+    key: str,
+    *,
+    date: str | None = None,
+    limit: int = 48,
+    offset: int = 0,
+) -> list[sqlite3.Row]:
+    """Visible images of one product, newest first, from any root; ``date`` is UTC ``YYYY-MM-DD``."""
+    where = ["s.satellite = ?", "s.sector = ?", "p.key = ?", VISIBLE]
+    params: list = [satellite, sector, key]
+    if date:
+        where.append("substr(s.start_time, 1, 10) = ?")
+        params.append(date)
+    return conn.execute(
+        f"""
+        SELECT {SCAN_COLUMNS}, {PRODUCT_COLUMNS}
+        FROM products p JOIN scans s ON s.id = p.scan_id
+        WHERE {' AND '.join(where)}
+        ORDER BY s.start_time DESC, p.id LIMIT ? OFFSET ?
+        """,
+        [*params, limit, offset],
+    ).fetchall()
+
+
+def neighbor_image(
+    conn: sqlite3.Connection,
+    satellite: str,
+    sector: str,
+    key: str,
+    start_time: str,
+    direction: str,
+) -> sqlite3.Row | None:
+    """Nearest older (``direction='older'``) or newer visible image of product ``key``."""
+    op, order = ("<", "DESC") if direction == "older" else (">", "ASC")
+    return conn.execute(
+        f"""
+        SELECT {SCAN_COLUMNS}, {PRODUCT_COLUMNS}
+        FROM products p JOIN scans s ON s.id = p.scan_id
+        WHERE s.satellite = ? AND s.sector = ? AND p.key = ? AND s.start_time {op} ?
+          AND {VISIBLE}
+        ORDER BY s.start_time {order} LIMIT 1
+        """,
+        (satellite, sector, key, start_time),
+    ).fetchone()
+
+
+def nearest_images(
+    conn: sqlite3.Connection, satellite: str, sector: str, start_time: str
+) -> list[sqlite3.Row]:
+    """For each product of a satellite/sector, its visible image nearest to ``start_time``.
+
+    Ties go to the older image. Products are returned in display order.
+    """
+    target = parse_iso(start_time)
+    out = []
+    for prod in sector_products(conn, satellite, sector):
+        at_or_before = conn.execute(
+            f"""
+            SELECT {SCAN_COLUMNS}, {PRODUCT_COLUMNS}
+            FROM products p JOIN scans s ON s.id = p.scan_id
+            WHERE s.satellite = ? AND s.sector = ? AND p.key = ? AND s.start_time <= ?
+              AND {VISIBLE}
+            ORDER BY s.start_time DESC LIMIT 1
+            """,
+            (satellite, sector, prod["key"], start_time),
+        ).fetchone()
+        after = neighbor_image(conn, satellite, sector, prod["key"], start_time, "newer")
+        candidates = [r for r in (at_or_before, after) if r is not None]
+        if candidates:
+            # min() keeps the first of equals, and the older candidate comes first.
+            out.append(
+                min(candidates, key=lambda r: abs(parse_iso(r["start_time"]) - target))
+            )
+    return out
+
+
+def sector_product_index(
+    conn: sqlite3.Connection, satellite: str, sector: str
+) -> list[sqlite3.Row]:
+    """Each product of a satellite/sector with its newest visible image, in display order."""
+    return conn.execute(
+        f"""
+        SELECT * FROM (
+            SELECT {SCAN_COLUMNS}, {PRODUCT_COLUMNS},
+                   ROW_NUMBER() OVER (
+                       PARTITION BY p.key ORDER BY s.start_time DESC, p.id
+                   ) AS rn,
+                   {KIND_RANK} AS kind_rank
+            FROM products p JOIN scans s ON s.id = p.scan_id
+            WHERE s.satellite = ? AND s.sector = ? AND {VISIBLE}
+        )
+        WHERE rn = 1
+        ORDER BY kind_rank, band, display_name
+        """,
+        (satellite, sector),
+    ).fetchall()
+
+
+def products_at(
+    conn: sqlite3.Connection, satellite: str, sector: str, start_time: str
+) -> list[sqlite3.Row]:
+    """Every visible product at one start time, from all roots' scan rows, in display order."""
+    return conn.execute(
+        f"""
+        SELECT {SCAN_COLUMNS}, {PRODUCT_COLUMNS}
+        FROM products p JOIN scans s ON s.id = p.scan_id
+        WHERE s.satellite = ? AND s.sector = ? AND s.start_time = ? AND {VISIBLE}
+        ORDER BY {PRODUCT_ORDER}
+        """,
+        (satellite, sector, start_time),
+    ).fetchall()
 
 
 def last_received(conn: sqlite3.Connection) -> dict[tuple[str, str], int]:
@@ -386,7 +405,7 @@ def sector_products(conn: sqlite3.Connection, satellite: str, sector: str) -> li
         FROM products p JOIN scans s ON s.id = p.scan_id
         WHERE s.satellite = ? AND s.sector = ? AND {VISIBLE}
         GROUP BY p.key, p.kind
-        ORDER BY p.kind = 'composite', MIN(p.band), MIN(p.display_name)
+        ORDER BY {KIND_RANK}, MIN(p.band), MIN(p.display_name)
         """,
         (satellite, sector),
     ).fetchall()

@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}{{ ref.satellite }} {{ ref.sector }}{% endblock %}
+{% block content %}
+  <nav class="crumbs"><a href="/">Latest</a></nav>
+  <h1>{{ ref.satellite }} · {{ ref.sector }}</h1>
+  {% for label, entries in groups %}
+    <section class="kind-group">
+      <h2>{{ label }}</h2>
+      <div class="grid small">
+        {% for e in entries %}
+          {% set r = e.row %}
+          <article class="card" data-product="{{ r.key }}">
+            <a href="{{ image_page_url(r) }}">
+              <img src="{{ image_url(r, 'thumb') }}" alt="{{ r.display_name }}" loading="lazy">
+            </a>
+            <div class="caption">
+              <div><strong>{{ r.display_name }}</strong>{% if r.description %} <span class="muted">{{ r.description }}</span>{% endif %}</div>
+              <div class="muted"><time datetime="{{ r.start_time }}">{{ utc_label(r.start_time) }}</time> · {{ humanize_age(e.age) }}</div>
+              <div><a class="history" href="{{ product_url(r) }}">history</a></div>
+            </div>
+          </article>
+        {% endfor %}
+      </div>
+    </section>
+  {% endfor %}
+{% endblock %}

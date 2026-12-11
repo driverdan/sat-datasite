@@ -39,11 +39,13 @@ def test_settings_table_matches_settings_class(monkeypatch):
 
 ROUTE_EXAMPLES = {
     "GET /": "/",
-    "GET /{sat}/{sector}/": "/goes-19/full-disk/?date=2026-12-11&product=band-13&page=1",
-    "GET /{sat}/{sector}/{ts}/": "/goes-19/full-disk/20261211T100020Z/?product=band-13",
+    "GET /{sat}/{sector}/": "/goes-19/full-disk/",
+    "GET /{sat}/{sector}/{key}/": "/goes-19/full-disk/tpw/?date=2026-12-11&page=1",
+    "GET /{sat}/{sector}/{key}/{ts}/": "/goes-19/full-disk/band-13/20261211T100020Z/",
     "GET /api/latest": "/api/latest",
-    "GET /api/{sat}/{sector}/scans": "/api/goes-19/full-disk/scans?product=band-13",
-    "GET /api/{sat}/{sector}/{ts}": "/api/goes-19/full-disk/20261211T100020Z",
+    "GET /api/{sat}/{sector}/products": "/api/goes-19/full-disk/products",
+    "GET /api/{sat}/{sector}/products/{key}": "/api/goes-19/full-disk/products/tpw?date=2026-12-11",
+    "GET /api/{sat}/{sector}/times/{ts}": "/api/goes-19/full-disk/times/20261211T100020Z",
     "GET /api/status": "/api/status",
     "GET /partials/overview": "/partials/overview",
     "GET /partials/status": "/partials/status",

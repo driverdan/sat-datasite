@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}{{ product.display_name }} · {{ ref.satellite }} {{ ref.sector }} history{% endblock %}
+{% block content %}
+  <nav class="crumbs"><a href="/">Latest</a> › <a href="{{ sector_url(product) }}">{{ ref.satellite }} · {{ ref.sector }}</a></nav>
+  <h1>{{ product.display_name }}{% if product.description %} <span class="muted">{{ product.description }}</span>{% endif %}</h1>
+  <form class="filters" method="get">
+    <label>Date (UTC) <input type="date" name="date" value="{{ date }}"></label>
+    <button type="submit">Filter</button>
+  </form>
+  {% if not items %}<p class="empty">No images match.</p>{% endif %}
+  <div class="grid small">
+    {% for r in items %}
+      <article class="card">
+        <a href="{{ image_page_url(r) }}">
+          <img src="{{ image_url(r, 'thumb') }}" alt="{{ r.display_name }}, {{ utc_label(r.start_time) }}" loading="lazy">
+        </a>
+        <div class="caption">
+          <div><time datetime="{{ r.start_time }}">{{ utc_label(r.start_time) }}</time></div>
+        </div>
+      </article>
+    {% endfor %}
+  </div>
+  <nav class="pager">
+    {% if page > 1 %}<a rel="prev" href="{{ product_url(product, date=date, page=page - 1) }}">← newer</a>{% endif %}
+    {% if has_more %}<a rel="next" href="{{ product_url(product, date=date, page=page + 1) }}">older →</a>{% endif %}
+  </nav>
+{% endblock %}

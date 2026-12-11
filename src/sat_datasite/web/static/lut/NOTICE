@@ -1,0 +1,13 @@
+Color lookup tables for GOES ABI Level 2 products
+=================================================
+
+The PNG files in this directory (acha.png, acht.png, dsi-cape.png, tpw.png,
+lst.png, sst.png, rrqpe.png) are copied unchanged from SatDump:
+
+  https://github.com/SatDump/SatDump
+  resources/lut/goes/abi/L2/  (installed at /usr/share/satdump/resources/lut/goes/abi/L2/)
+
+SatDump is licensed under the GNU General Public License, version 3.0.
+See https://www.gnu.org/licenses/gpl-3.0.html.
+
+Each file is a 256x10 strip; column v gives the color for 8-bit source value v.

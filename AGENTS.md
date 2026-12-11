@@ -18,12 +18,12 @@ openspec validate <change> --strict       # validate planning artifacts
 
 | Path | Role |
 |---|---|
-| `src/sat_datasite/naming.py` | **The only place that knows SatDump's path and filename formats.** Scan dir regex, band/composite patterns, ABI band table, slug and key rules, timestamp conversions. |
+| `src/sat_datasite/naming.py` | **The only place that knows SatDump's path and filename formats.** Scan dir regex, band/composite patterns (`IMAGES/`), the L2 derived-product pattern and table (`L2/`), the root → parser map, ABI band table, LUT lookup, slug and key rules, timestamp conversions. |
 | `src/sat_datasite/ingest.py` | Walk → diff → index update (with delete guard) → job queue → process pool → results. Also startup recovery and `ingest_health`. |
-| `src/sat_datasite/derivatives.py` | Runs in worker processes: decode, resize, atomic WebP write. No DB access. |
+| `src/sat_datasite/derivatives.py` | Runs in worker processes: decode, colorize derived products, resize, atomic WebP write. No DB access. |
 | `src/sat_datasite/db.py` | Connection helper, append-only `MIGRATIONS`, and all read queries. |
 | `src/sat_datasite/status.py` | SatDump `/api` client (2 s timeout, 5 s cache) and per-sector freshness. |
-| `src/sat_datasite/web/` | FastAPI app factory `create_app(settings, status_client=, clock=)`, `urls.py` URL builders, Jinja templates, vendored `htmx.min.js` (2.0.4). |
+| `src/sat_datasite/web/` | FastAPI app factory `create_app(settings, status_client=, clock=)`, `urls.py` URL builders, Jinja templates, vendored `htmx.min.js` (2.0.4) and L2 color tables (`static/lut/`). |
 | `tests/conftest.py` | `build_tree()` builds a fake SatDump tree with every edge case (see below), plus `make_settings()`. |
 | `openspec/` | Specs and change history. Requirements live in `openspec/changes/*/specs/` until archived to `openspec/specs/`. |
 
@@ -31,10 +31,10 @@ openspec validate <change> --strict       # validate planning artifacts
 
 - **Never write to the data directory.** It's SatDump's live archive, mounted read-only in Docker. All output goes under `SATDS_CACHE_DIR`.
 - **Only the main ingest process writes to the database.** Workers return a `JobResult`, and the main process records it. Web opens read connections only (`create=False`), except for `migrate()` at startup.
-- **URLs never contain internal IDs.** Pages and images are addressed by satellite slug, sector slug, scan timestamp and product key. Image URLs carry `src_mtime_ns` as their version. Build URLs only through `web/urls.py`.
+- **URLs never contain internal IDs.** Pages and images are addressed by satellite slug, sector slug, product key and scan timestamp, in that order (product first, timestamp last): `/{sat}/{sector}/{key}/{ts}/` and `/img/{sat}/{sector}/{key}/{ts}/…`. `(sat, sector, key, ts)` names one product across both roots, because band/composite files only parse under `IMAGES/` and derived ones only under `L2/`. Image URLs carry `src_mtime_ns` as their version. Build URLs only through `web/urls.py`.
 - **A product is visible only when `status = 'ready'`.** A row becomes ready only after both derivatives are fully written (`*.tmp`, then `os.replace`). Don't add any other path to visibility.
 - **Migrations are append-only.** Add a new entry to `db.MIGRATIONS`; never edit an applied one. Both processes run `migrate()` concurrently under `BEGIN IMMEDIATE`.
-- **Removals go through the delete guard** in `Ingestor.update_index`. Never delete index rows for a satellite or sector whose directory wasn't listed successfully in the current pass.
+- **Removals go through the delete guard** in `Ingestor.update_index`. It works per walk root (`IMAGES/`, `L2/`; a row's root is the first segment of its scan's `dir_relpath`). Never delete index rows for a root, satellite or sector whose directory wasn't listed successfully in the current pass.
 - **Serve files only via DB-stored relpaths and a `realpath` containment check**, as the `/img/` route does. Never build a filesystem path from URL text.
 
 ## SatDump data facts (verified against real output)
@@ -53,13 +53,22 @@ These are why the code looks the way it does. Don't "simplify" them away.
   - `IMAGES/Unknown/` exists.
 - **Composite names can end in digits** (`abi_7_13_15.png`). Only band files get the `_<n>` duplicate rule.
 - **Most composites are RGBA,** not only the "(Transparent)" ones. That's why derivatives are WebP: JPEG would lose the alpha channel.
+- **L2 (derived) products live in a separate root,** `L2/<sat>/<sector>/<scan>/G19_<NAME>_<ts>.png` (ACHA, ACHT, DSI, TPW, SST, LST; RRQPE is possible). They're indexed under the same satellite and sector as the imagery, as kind `derived`.
+  - Every L2 PNG is 8-bit grayscale (`L`), 1086² or 5424². Pixel value 0 means no data (42–87% of pixels).
+  - L2 `product.cbor` has projection data only: no scale, offset or units. Pixel values can't be turned into physical values.
+  - Each product arrives about hourly, but in whichever scan slot is current: TPW at :00 or :50, ACHA at :10/:40/:50, DSI at :00/:40/:50. A scan directory holds an arbitrary 2–5 products, which is why browsing is product-first. Many L2 start times have no `IMAGES/` scan.
+  - SST and LST come every 4 h (02, 06, 10, 14, 18, 22 UTC) with about 70 min lag; the others lag about 30 min.
+  - `L2/` may be absent. Only `IMAGES/` is required at startup.
+- **Derived derivatives are colorized** with SatDump's LUTs, vendored in `src/sat_datasite/web/static/lut/` (see the `NOTICE` there; GPL-3.0). That one copy is used by the workers and served as the color scale on the image page.
+  - Colorize at full resolution, *then* resize. Value 0 becomes transparent. Colorized images resample with BOX, not Lanczos, which rings at no-data edges.
+  - A derivative's version is only the source mtime. **Changing a LUT doesn't regenerate existing derivatives:** delete the `derived` products' derivatives (or the cache) to recolor.
 - **Size:** about 28.5k PNGs and about 150 GB; Full Disk PNGs are up to 42 MB, 5424². A full walk takes about 0.5 s, and a full backfill about 53 min at 4 workers. Derivatives come to about 6 GB (about 4% of source).
 
 ## Testing conventions
 
 - **Tests are deterministic.** Inject `clock=` into `Ingestor`, `create_app` and `ingest_health`. Never `sleep`.
 - **Use `InlineExecutor`** (`executor_factory=lambda n: InlineExecutor()`) to run jobs in-process. Use the real `process_pool_factory` only for pool/crash tests. Job functions passed to a real pool must be top-level and picklable.
-- **Fixture tree.** `build_tree()` gives all files `OLD_MTIME`, so they're settled at `NOW`. It covers a truncated PNG, a symlink that escapes the data root, a `_1.png` duplicate, `product.cbor`, a non-conforming directory, `Unknown/`, a loose `.lrit.gif`, 500² Mesoscale images and RGBA composites. Expected counts: 10 product files, 9 ready, 1 error.
+- **Fixture tree.** `build_tree()` gives all files `OLD_MTIME`, so they're settled at `NOW`. It covers a truncated PNG, a symlink that escapes the data root, a `_1.png` duplicate, `product.cbor`, a non-conforming directory, `Unknown/`, a loose `.lrit.gif`, 500² Mesoscale images and RGBA composites. Its `L2/` tree has TPW at a start time shared with an imagery scan, ACHA and an unknown `XYZ` at an L2-only start time, `product.cbor` and a misplaced band file. Expected counts: 13 product files, 12 ready, 1 error.
 - **Status mocking.** Mock SatDump with `respx`. `TestClient` traffic doesn't go through respx, so don't add pass-through routes.
 - **The README is tested.** `tests/test_readme.py` fails if the settings table drifts from `Settings`, or if a documented route has no example or doesn't respond. When you add a setting or a route, update the README table, and for routes, `ROUTE_EXAMPLES`.
 

@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}{{ s.display_name }} · {{ s.satellite }} {{ s.sector }} {{ s.start_time }}{% endblock %}
+{% block content %}
+  <nav class="crumbs">
+    <a href="/">Latest</a> › <a href="{{ sector_url(s) }}">{{ s.satellite }} · {{ s.sector }}</a>
+    › <a href="{{ product_url(s) }}">{{ s.display_name }} history</a>
+  </nav>
+  <h1>{{ s.display_name }}{% if s.description %} <span class="muted">{{ s.description }}</span>{% endif %}</h1>
+  <p class="muted">{{ s.satellite }} · {{ s.sector }} · <time datetime="{{ s.start_time }}">{{ utc_label(s.start_time) }}</time></p>
+  <div class="detail">
+    <figure class="viewer">
+      <a href="{{ image_url(s, 'original') }}" title="Open full resolution">
+        <img src="{{ image_url(s, 'display') }}" alt="{{ s.display_name }}">
+      </a>
+      {% if color_scale %}
+        <div class="color-scale">
+          <span class="muted">low</span>
+          <img src="{{ color_scale }}" alt="{{ s.display_name }} color scale, low to high">
+          <span class="muted">high</span>
+        </div>
+      {% endif %}
+      <figcaption>
+        {{ s.width }}×{{ s.height }}
+        · <a href="{{ image_url(s, 'original') }}" class="full-res">full resolution (PNG)</a>
+      </figcaption>
+      <div class="pager">
+        {% if older %}<a rel="prev" class="older" href="{{ image_page_url(older) }}">← older ({{ utc_label(older.start_time) }})</a>{% else %}<span class="muted">no older {{ s.display_name }} image</span>{% endif %}
+        {% if newer %}<a rel="next" class="newer" href="{{ image_page_url(newer) }}">newer ({{ utc_label(newer.start_time) }}) →</a>{% else %}<span class="muted">no newer {{ s.display_name }} image</span>{% endif %}
+      </div>
+    </figure>
+    <nav class="products">
+      {% for label, members in groups %}
+        <h2>{{ label }}</h2>
+        <ul>
+          {% for p in members %}
+            <li{% if p.key == s.key %} class="selected" aria-current="true"{% endif %} data-product="{{ p.key }}">
+              <a href="{{ image_page_url(p) }}">{{ p.display_name }}</a>
+              {% if p.start_time != s.start_time %}<time class="other-time" datetime="{{ p.start_time }}">{{ p.start_time[11:16] }} UTC{% if p.start_time[:10] != s.start_time[:10] %}, {{ p.start_time[:10] }}{% endif %}</time>{% endif %}
+              {% if p.description %}<span class="muted">{{ p.description }}</span>{% endif %}
+            </li>
+          {% endfor %}
+        </ul>
+      {% endfor %}
+    </nav>
+  </div>
+{% endblock %}

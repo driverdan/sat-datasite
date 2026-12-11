@@ -43,3 +43,9 @@ h2 { font-size: 1rem; margin: 0; }
 .crumbs { font-size: .9rem; color: var(--muted); }
 .filters { display: flex; flex-wrap: wrap; gap: 1rem; align-items: end; margin-bottom: 1rem; }
 .filters input, .filters select, .filters button { background: var(--panel); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: .3rem .5rem; }
+.kind-group { margin-bottom: 1.5rem; }
+.kind-group h2 { margin-bottom: .5rem; }
+.products h2 { margin-top: .75rem; font-size: .9rem; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+.products .other-time { font-size: .8rem; color: var(--warn); margin-left: .35rem; }
+.color-scale { display: flex; align-items: center; gap: .5rem; margin-top: .5rem; }
+.color-scale img { flex: 1; height: 14px; min-width: 0; image-rendering: pixelated; border-radius: 2px; }

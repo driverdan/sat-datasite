@@ -1,11 +1,11 @@
 """Ingest worker: walk SatDump output, diff against the index, produce derivatives.
 
 Design notes (see openspec design D3-D7):
-- Every pass walks the whole ``IMAGES/`` tree and diffs ``(relpath, size, mtime_ns)``
+- Every pass walks the whole ``IMAGES/`` and ``L2/`` trees and diffs ``(relpath, size, mtime_ns)``
   against the ``products`` table. There is no open/closed scan state.
 - A file is eligible once its mtime is older than ``settle_seconds``.
 - Decoding/encoding runs in a process pool; only this process writes to the database.
-- Removals are guarded against a missing/empty mount (D5).
+- Removals are guarded against a missing/empty mount (D5), per walk root.
 """
 
 from __future__ import annotations
@@ -31,7 +31,8 @@ from .naming import (
     ScanDir,
     is_satellite_dir,
     is_sector_dir,
-    parse_product_file,
+    ROOT_PARSERS,
+    lut_path,
     parse_scan_dir,
     ts_slug,
 )
@@ -58,12 +59,17 @@ class SourceFile:
 
 @dataclass
 class WalkResult:
-    images_ok: bool = False
+    # walk roots (``IMAGES``, ``L2``) whose top directory was listed successfully
+    ok_roots: set[str] = field(default_factory=set)
     files: dict[str, SourceFile] = field(default_factory=dict)
-    # (satellite, sector) pairs whose sector directory was listed successfully
-    listed_sectors: set[tuple[str, str]] = field(default_factory=set)
+    # (root, satellite, sector) triples whose sector directory was listed successfully
+    listed_sectors: set[tuple[str, str, str]] = field(default_factory=set)
     # scan dirs (relpath) that exist but could not be listed
     failed_scans: set[str] = field(default_factory=set)
+
+    @property
+    def images_ok(self) -> bool:
+        return "IMAGES" in self.ok_roots
 
 
 def _scandir(path: Path) -> list[os.DirEntry] | None:
@@ -76,13 +82,24 @@ def _scandir(path: Path) -> list[os.DirEntry] | None:
 
 
 def walk(data_dir: Path) -> WalkResult:
-    """List every scan directory and stat every product PNG."""
+    """List every scan directory of every root and stat every product PNG.
+
+    ``L2/`` is optional: when it does not exist it is skipped silently.
+    """
     result = WalkResult()
-    images = data_dir / "IMAGES"
-    sats = _scandir(images) if images.is_dir() else None
+    for root_name, parse in ROOT_PARSERS.items():
+        root = data_dir / root_name
+        if not root.is_dir():
+            continue  # a missing IMAGES/ is reported by walk_and_index
+        _walk_root(root, root_name, parse, result)
+    return result
+
+
+def _walk_root(root: Path, root_name: str, parse, result: WalkResult) -> None:
+    sats = _scandir(root)
     if sats is None:
-        return result
-    result.images_ok = True
+        return
+    result.ok_roots.add(root_name)
     for sat in sats:
         if not sat.is_dir(follow_symlinks=False) or not is_satellite_dir(sat.name):
             continue
@@ -95,20 +112,20 @@ def walk(data_dir: Path) -> WalkResult:
             scans = _scandir(Path(sector.path))
             if scans is None:
                 continue
-            result.listed_sectors.add((sat.name, sector.name))
+            result.listed_sectors.add((root_name, sat.name, sector.name))
             for scan_entry in scans:
                 if not scan_entry.is_dir(follow_symlinks=False):
                     continue
                 scan = parse_scan_dir(sat.name, sector.name, scan_entry.name)
                 if scan is None:
                     continue
-                scan_rel = f"IMAGES/{sat.name}/{sector.name}/{scan_entry.name}"
+                scan_rel = f"{root_name}/{sat.name}/{sector.name}/{scan_entry.name}"
                 entries = _scandir(Path(scan_entry.path))
                 if entries is None:
                     result.failed_scans.add(scan_rel)
                     continue
                 for entry in entries:
-                    name = parse_product_file(entry.name)
+                    name = parse(entry.name)
                     if name is None:
                         continue
                     try:
@@ -121,7 +138,14 @@ def walk(data_dir: Path) -> WalkResult:
                     result.files[rel] = SourceFile(
                         rel, st.st_size, st.st_mtime_ns, scan, scan_rel, name
                     )
-    return result
+
+
+def _lut_for(kind: str, key: str) -> str | None:
+    """LUT path a worker should colorize with: only derived products with a known table."""
+    if kind != "derived":
+        return None
+    path = lut_path(key)
+    return str(path) if path else None
 
 
 # ------------------------------------------------------------------ executor helpers
@@ -261,23 +285,29 @@ class Ingestor:
                     )
                     stats.changed += 1
 
-            if result.images_ok:
-                unlisted = sorted(
-                    {(r["satellite"], r["sector"]) for r in existing.values()}
-                    - result.listed_sectors
-                )
-                for sat, sector in unlisted:
+            # A row may only be removed when its own root and sector were listed this pass.
+            def root_of(row) -> str:
+                return row["dir_relpath"].split("/", 1)[0]
+
+            unlisted = sorted(
+                {(root_of(r), r["satellite"], r["sector"]) for r in existing.values()}
+                - result.listed_sectors
+            )
+            for root, sat, sector in unlisted:
+                if root in result.ok_roots:
                     log.warning(
-                        "IMAGES/%s/%s is missing or unreadable; keeping its indexed products",
+                        "%s/%s/%s is missing or unreadable; keeping its indexed products",
+                        root,
                         sat,
                         sector,
                     )
+            for root in sorted({root_of(r) for r in existing.values()} - result.ok_roots):
+                log.warning("%s/ is missing or unreadable; keeping its indexed products", root)
             missing = [
                 row
                 for rel, row in existing.items()
                 if rel not in result.files
-                and result.images_ok
-                and (row["satellite"], row["sector"]) in result.listed_sectors
+                and (root_of(row), row["satellite"], row["sector"]) in result.listed_sectors
                 and row["dir_relpath"] not in result.failed_scans
             ]
             if missing:
@@ -346,7 +376,7 @@ class Ingestor:
         busy = [j.product_id for j in self.in_flight.values()]
         rows = self.conn.execute(
             f"""
-            SELECT p.id, p.src_relpath, p.src_mtime_ns, p.key,
+            SELECT p.id, p.src_relpath, p.src_mtime_ns, p.key, p.kind,
                    s.sat_slug, s.sector_slug, s.start_time
             FROM products p JOIN scans s ON s.id = p.scan_id
             WHERE p.status IN ('pending', 'error') AND p.next_attempt_at <= ?
@@ -367,6 +397,7 @@ class Ingestor:
                 key=r["key"],
                 thumb_size=self.settings.thumb_size,
                 display_size=self.settings.display_size,
+                lut=_lut_for(r["kind"], r["key"]),
             )
             for r in rows
         ]

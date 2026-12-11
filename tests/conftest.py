@@ -46,8 +46,15 @@ class DataTree:
     images: Path
     outside: Path
 
+    @property
+    def l2(self) -> Path:
+        return self.root / "L2"
+
     def scan(self, sat: str, sector: str, stamp: str) -> Path:
         return self.images / sat / sector / stamp
+
+    def l2_scan(self, sat: str, sector: str, stamp: str) -> Path:
+        return self.l2 / sat / sector / stamp
 
 
 def build_tree(base: Path) -> DataTree:
@@ -62,6 +69,13 @@ def build_tree(base: Path) -> DataTree:
     GOES-19/Mesoscale 1/2026-12-11_10-05-25: band 2 (500x500), Day Cloud Convection (RGBA 500x500)
     GOES-18/Full Disk/2026-12-11_09-50-21: band 13
     Unknown/ (empty), loose abc.lrit.gif in IMAGES/
+
+    L2/GOES-19/Full Disk:
+      2026-12-11_10-00-20: TPW (same start time as the band 13 scan above), product.cbor,
+                           misplaced G19_13 band file (ignored: bands only count under IMAGES/)
+      2026-12-11_10-40-20: ACHA and unknown XYZ (an L2-only start time)
+
+    Totals: 13 product files; 12 become ready, 1 (the truncated band 13) errors.
     """
     root = base / "data"
     images = root / "IMAGES"
@@ -101,6 +115,15 @@ def build_tree(base: Path) -> DataTree:
 
     (images / "Unknown").mkdir()
     (images / "abc.lrit.gif").write_bytes(b"GIF89a")
+
+    s = t.l2_scan(*fd, "2026-12-11_10-00-20")
+    write_png(s / "G19_TPW_20261211T100020Z.png")
+    write_png(s / "G19_13_20261211T100020Z.png")
+    (s / "product.cbor").write_bytes(b"\xa1cfoo")
+
+    s = t.l2_scan(*fd, "2026-12-11_10-40-20")
+    write_png(s / "G19_ACHA_20261211T104020Z.png")
+    write_png(s / "G19_XYZ_20261211T104020Z.png")
     return t
 
 

@@ -21,6 +21,7 @@ class Job:
     key: str
     thumb_size: int
     display_size: int
+    lut: str | None = None  # absolute path of a LUT strip; colorize derived products with it
 
 
 @dataclass(frozen=True)
@@ -43,7 +44,36 @@ def _target_mode(im: Image.Image) -> str:
     return "RGBA" if has_alpha else "RGB"
 
 
-def _resized(im: Image.Image, size: int) -> Image.Image:
+LUT_ROW = 5  # SatDump LUT strips are 256x10; any row works, use the middle one
+
+
+def _lut_palette(lut_path: str) -> list[int]:
+    """Flat RGBA palette from a 256-wide LUT strip; index 0 (no data) is fully transparent."""
+    with Image.open(lut_path) as strip:
+        strip = strip.convert("RGB")
+        if strip.width != 256:
+            raise ValueError(f"LUT {lut_path} is {strip.width} px wide, expected 256")
+        palette: list[int] = []
+        for v in range(256):
+            r, g, b = strip.getpixel((v, LUT_ROW))
+            palette += [r, g, b, 0 if v == 0 else 255]
+    return palette
+
+
+def colorize(im: Image.Image, lut_path: str) -> Image.Image:
+    """Map an 8-bit grayscale image through a LUT to RGBA, at full resolution.
+
+    This must happen before any resizing: resampling the 8-bit values first would blend
+    neighbouring values (including 0 = no data) into colors that are not in the data.
+    """
+    indexed = (im if im.mode == "L" else im.convert("L")).copy()
+    indexed.putpalette(_lut_palette(lut_path), rawmode="RGBA")  # mode becomes "P"
+    return indexed.convert("RGBA")
+
+
+def _resized(
+    im: Image.Image, size: int, resample: Image.Resampling = Image.Resampling.LANCZOS
+) -> Image.Image:
     """Longest edge at most ``size``; never upscaled."""
     longest = max(im.size)
     if longest <= size:
@@ -51,7 +81,7 @@ def _resized(im: Image.Image, size: int) -> Image.Image:
     factor = longest // size
     out = im.reduce(factor) if factor >= 2 else im
     out = out.copy() if out is im else out
-    out.thumbnail((size, size), Image.Resampling.LANCZOS)
+    out.thumbnail((size, size), resample)
     return out
 
 
@@ -73,12 +103,21 @@ def make_derivatives(job: Job) -> JobResult:
     with Image.open(job.src_path) as src:
         src.load()  # full decode; truncated files raise here
         width, height = src.size
-        im = src.convert(_target_mode(src)) if src.mode not in ("RGB", "RGBA") else src.copy()
+        # Colorized data fields use an area average: Lanczos rings at no-data edges and
+        # would brighten the colors there, misrepresenting the values.
+        resample = Image.Resampling.LANCZOS
+        if job.lut:
+            im = colorize(src, job.lut)
+            resample = Image.Resampling.BOX
+        elif src.mode in ("RGB", "RGBA"):
+            im = src.copy()
+        else:
+            im = src.convert(_target_mode(src))
     out_dir = Path(job.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     paths: dict[str, str] = {}
     for variant, size in (("display", job.display_size), ("thumb", job.thumb_size)):
         path = out_dir / derivative_name(job.key, variant, job.src_mtime_ns)
-        _write_atomic(_resized(im, size), path)
+        _write_atomic(_resized(im, size, resample), path)
         paths[variant] = str(path)
     return JobResult(job.product_id, job.src_mtime_ns, width, height, paths)

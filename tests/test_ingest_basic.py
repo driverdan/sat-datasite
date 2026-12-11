@@ -1,6 +1,8 @@
 """Discovery, diff and the minimal end-to-end pass (tasks 4.1, 4.3, 4.4)."""
 
+import logging
 import os
+import shutil
 import subprocess
 import sys
 
@@ -37,8 +39,12 @@ def test_walk_finds_only_layout_conforming_products(tree):
     assert "product.cbor" not in names
     assert not any("not-a-scan" in r for r in result.files)
     assert not any("Unknown" in r for r in result.files)
-    assert ("GOES-19", "Full Disk") in result.listed_sectors
-    assert len(result.files) == 10
+    assert ("IMAGES", "GOES-19", "Full Disk") in result.listed_sectors
+    assert ("L2", "GOES-19", "Full Disk") in result.listed_sectors
+    assert result.ok_roots == {"IMAGES", "L2"}
+    assert "product.cbor" not in names
+    assert not any(r.startswith("L2/") and "G19_13_" in r for r in result.files)
+    assert len(result.files) == 13
 
 
 def test_new_scan_discovered_with_utc_start(settings):
@@ -49,6 +55,54 @@ def test_new_scan_discovered_with_utc_start(settings):
         "AND start_time='2026-12-11T10:00:20Z'"
     ).fetchone()
     assert row is not None
+    ing.close()
+
+
+def test_l2_products_indexed_under_imagery_sector(settings):
+    ing = make_ingestor(settings)
+    ing.walk_and_index()
+    rows = {
+        r["key"]: r
+        for r in ing.conn.execute(
+            "SELECT p.*, s.satellite, s.sector, s.start_time, s.dir_relpath FROM products p "
+            "JOIN scans s ON s.id = p.scan_id WHERE p.kind = 'derived'"
+        )
+    }
+    assert set(rows) == {"tpw", "acha", "xyz"}
+    acha = rows["acha"]
+    assert (acha["satellite"], acha["sector"], acha["start_time"]) == (
+        "GOES-19",
+        "Full Disk",
+        "2026-12-11T10:40:20Z",
+    )
+    assert rows["tpw"]["description"] == "Total Precipitable Water"
+    assert rows["xyz"]["description"] == ""
+    ing.close()
+
+
+def test_same_start_time_in_both_roots(settings):
+    ing = make_ingestor(settings)
+    ing.walk_and_index()
+    scans = ing.conn.execute(
+        "SELECT s.dir_relpath, p.key FROM scans s JOIN products p ON p.scan_id = s.id "
+        "WHERE s.satellite = 'GOES-19' AND s.sector = 'Full Disk' "
+        "AND s.start_time = '2026-12-11T10:00:20Z' ORDER BY s.dir_relpath, p.key"
+    ).fetchall()
+    assert [tuple(r) for r in scans] == [
+        ("IMAGES/GOES-19/Full Disk/2026-12-11_10-00-20", "abi-false-color"),
+        ("IMAGES/GOES-19/Full Disk/2026-12-11_10-00-20", "band-13"),
+        ("L2/GOES-19/Full Disk/2026-12-11_10-00-20", "tpw"),
+    ]
+    ing.close()
+
+
+def test_no_l2_dir_is_not_an_error(settings, tree, caplog):
+    shutil.rmtree(tree.l2)
+    ing = make_ingestor(settings)
+    with caplog.at_level(logging.WARNING):
+        ing.walk_and_index()
+    assert "L2" not in caplog.text
+    assert ing.conn.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 10
     ing.close()
 
 
@@ -100,7 +154,7 @@ def test_run_once_produces_ready_rows(settings):
     make_ingestor(settings).run_once()
     conn = db.connect(settings.db_path)
     by_status = dict(conn.execute("SELECT status, COUNT(*) FROM products GROUP BY status").fetchall())
-    assert by_status.get("ready", 0) >= 9
+    assert by_status.get("ready", 0) == 12
     assert by_status.get("error") == 1  # the truncated PNG
     last = db.get_state(conn, "last_pass_at")
     assert last is not None
@@ -129,3 +183,16 @@ def test_cli_ingest_once(settings, tmp_path):
     conn = db.connect(settings.db_path)
     ready = conn.execute("SELECT COUNT(*) FROM products WHERE status='ready'").fetchone()[0]
     assert ready >= 9
+
+
+def test_jobs_carry_lut_for_known_derived_products(settings):
+    ing = make_ingestor(settings)
+    ing.walk_and_index()
+    jobs = {j.key: j for j in ing.due_jobs(100)}
+    assert jobs["tpw"].lut is not None and jobs["tpw"].lut.endswith("/static/lut/tpw.png")
+    assert os.path.isfile(jobs["tpw"].lut)
+    assert jobs["acha"].lut.endswith("/acha.png")
+    assert jobs["xyz"].lut is None
+    assert jobs["band-13"].lut is None
+    assert jobs["abi-false-color"].lut is None
+    ing.close()

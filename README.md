@@ -4,7 +4,7 @@ A web viewer for GOES imagery decoded by [SatDump](https://github.com/SatDump/Sa
 
 It has two processes, built from one Docker image:
 
-- **ingest** watches the SatDump output directory, which is mounted read-only. It indexes image products in SQLite and writes web-sized WebP derivatives to a cache volume.
+- **ingest** watches the SatDump output directory, which is mounted read-only. It indexes image products (`IMAGES/`) and, when present, Level 2 derived products (`L2/`: cloud top height and temperature, stability, precipitable water, sea and land surface temperature) in SQLite, and writes web-sized WebP derivatives to a cache volume. Derived products are 8-bit grayscale data, so their derivatives are colorized with SatDump's color tables (vendored in `src/sat_datasite/web/static/lut/`, GPL-3.0; see the `NOTICE` there).
 - **web** serves the pages, the image files and a JSON API. It also shows live receiver status from SatDump's built-in HTTP server.
 
 ## Configuration
@@ -14,7 +14,7 @@ All settings are environment variables with the `SATDS_` prefix.
 <!-- settings-table:start -->
 | Variable | Default | Meaning |
 |---|---|---|
-| `SATDS_DATA_DIR` | `/data` | SatDump output directory (the one that contains `IMAGES/`). Mounted read-only. |
+| `SATDS_DATA_DIR` | `/data` | SatDump output directory (the one that contains `IMAGES/` and, optionally, `L2/`). Mounted read-only. |
 | `SATDS_CACHE_DIR` | `/cache` | Writable directory for derivatives (`<cache>/derivatives`). |
 | `SATDS_DB_PATH` | `/cache/index.sqlite3` | SQLite index database. |
 | `SATDS_SATDUMP_STATUS_URL` | `http://host.docker.internal:8080/api` | SatDump `--http_server` status endpoint. Never shown to clients. |
@@ -39,16 +39,20 @@ All settings are environment variables with the `SATDS_` prefix.
 URLs use natural keys only (satellite, sector, scan time, product), so they stay valid after the index is rebuilt. Slugs are lowercase with hyphens, for example `goes-19` and `full-disk`. Scan times use the form `20261211T145020Z`.
 
 <!-- routes-table:start -->
+URLs name the product first and the scan time last. `{key}` is a product key such as `band-13`, `abi-false-color` or `tpw`. `{ts}` is the scan start time, as in `20261211T100020Z`.
+
 | Route | Returns |
 |---|---|
 | `GET /` | Latest image of each satellite/sector's default product. Refreshes every 60 s. |
-| `GET /{sat}/{sector}/` | Scan history, newest first. Query: `date=YYYY-MM-DD`, `product=<key>`, `page=N`. |
-| `GET /{sat}/{sector}/{ts}/` | Scan detail. Query: `product=<key>`. Older and newer links skip scans that don't have that product. |
-| `GET /img/{sat}/{sector}/{ts}/{key}/{thumb,display}.{version}.webp` | Derivative image, cached for a year (`immutable`). An out-of-date version redirects (302) to the current one. |
-| `GET /img/{sat}/{sector}/{ts}/{key}/original.{version}.png` | Original PNG, byte-identical. Cached for one day. |
+| `GET /{sat}/{sector}/` | Every product of the sector, grouped as Bands, Composites and Derived, each with its newest image. |
+| `GET /{sat}/{sector}/{key}/` | One product's history, newest first. Query: `date=YYYY-MM-DD`, `page=N`. |
+| `GET /{sat}/{sector}/{key}/{ts}/` | One product at one time, with older and newer links for that product, a switcher to every other product at its nearest time, and a color scale for derived products. |
+| `GET /img/{sat}/{sector}/{key}/{ts}/{thumb,display}.{version}.webp` | Derivative image, cached for a year (`immutable`). An out-of-date version redirects (302) to the current one. Derived (L2) products are colorized. |
+| `GET /img/{sat}/{sector}/{key}/{ts}/original.{version}.png` | Original PNG, byte-identical (grayscale for derived products). Cached for one day. |
 | `GET /api/latest` | JSON: latest default-product image per satellite/sector. |
-| `GET /api/{sat}/{sector}/scans` | JSON: paginated scans. Same query parameters as the history page. |
-| `GET /api/{sat}/{sector}/{ts}` | JSON: a scan's products with thumbnail, display and original URLs. |
+| `GET /api/{sat}/{sector}/products` | JSON: the sector's products, each with its newest image. |
+| `GET /api/{sat}/{sector}/products/{key}` | JSON: one product's images, paginated. Same query parameters as the history page. |
+| `GET /api/{sat}/{sector}/times/{ts}` | JSON: every product at one scan time, from both `IMAGES/` and `L2/`, with thumbnail, display and original URLs. |
 | `GET /api/status` | JSON: receiver lock state, SNR, BER, and last-received time and stale flag per satellite/sector. |
 | `GET /partials/overview`, `GET /partials/status` | HTML fragments used for auto-refresh. |
 | `GET /healthz` | `200` when the index database can be read, otherwise `503`. |
@@ -89,15 +93,15 @@ You need Docker with Compose v2.24 or newer, and SatDump running on the same hos
 ### What runs
 
 - `web` serves the UI and API. It reaches SatDump's status endpoint via `host.docker.internal` (the `host-gateway` mapping), which requires the host firewall to allow container traffic to port 8080.
-- `ingest` walks `/data/IMAGES` every `SATDS_POLL_SECONDS`, and writes derivatives and the index to the `satds-cache` volume. It is limited to 4 CPUs, 2 GB of memory and a low block-I/O weight, so the backfill doesn't starve the live SatDump decoder. A stop signal lets in-flight images finish (up to 20 s); anything left over is requeued.
+- `ingest` walks `/data/IMAGES` and `/data/L2` every `SATDS_POLL_SECONDS`, and writes derivatives and the index to the `satds-cache` volume. It is limited to 4 CPUs, 2 GB of memory and a low block-I/O weight, so the backfill doesn't starve the live SatDump decoder. A stop signal lets in-flight images finish (up to 20 s); anything left over is requeued.
 - Health checks: `web` uses `GET /healthz`. `ingest` uses `sat-datasite ingest-health`, which fails if no pass has completed in `SATDS_HEALTH_STALE_PASSES × SATDS_POLL_SECONDS`.
 
 ### Delete guard
 
-When source files disappear (for example after you delete old SatDump output), ingest removes them from the index and deletes their derivatives. It skips all removals in a pass when:
+When source files disappear (for example after you delete old SatDump output), ingest removes them from the index and deletes their derivatives. It skips removals in a pass when:
 
-- `IMAGES/`, or the satellite/sector directory holding them, is missing or unreadable, or
-- more than `SATDS_DELETE_GUARD_FRACTION` (default 10%) of indexed products would be removed at once.
+- the root (`IMAGES/` or `L2/`), or the satellite/sector directory holding them in that root, is missing or unreadable (only that root's or sector's products are kept), or
+- more than `SATDS_DELETE_GUARD_FRACTION` (default 10%) of indexed products would be removed at once (then nothing is removed).
 
 When this happens, the log shows `delete guard: N of M indexed products are missing ...`. If the deletion was intentional, allow it for one run:
 

@@ -18,7 +18,7 @@ from fastapi.templating import Jinja2Templates
 
 from .. import db
 from ..config import Settings, get_settings
-from ..naming import parse_iso, ts_from_slug
+from ..naming import KINDS, lut_file, parse_iso, ts_from_slug
 from ..status import FreshnessCache, StatusClient
 from . import urls
 
@@ -28,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 PAGE_SIZE = 48
 DERIVATIVE_CACHE = "public, max-age=31536000, immutable"
 ORIGINAL_CACHE = "public, max-age=86400"
+KIND_LABELS = {"band": "Bands", "composite": "Composites", "derived": "Derived"}
 
 
 def humanize_age(seconds: float | None) -> str:
@@ -73,8 +74,9 @@ def create_app(
     app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
     templates = Jinja2Templates(directory=HERE / "templates")
     templates.env.globals.update(
-        scan_url=urls.scan_url,
         sector_url=urls.sector_url,
+        product_url=urls.product_url,
+        image_page_url=urls.image_page_url,
         image_url=urls.image_url,
         humanize_age=humanize_age,
         utc_label=utc_label,
@@ -139,8 +141,8 @@ def create_app(
 
     # ------------------------------------------------------------ images
 
-    @app.get("/img/{sat}/{sector}/{ts}/{key}/{filename}")
-    def image(sat: str, sector: str, ts: str, key: str, filename: str, conn=Conn):
+    @app.get("/img/{sat}/{sector}/{key}/{ts}/{filename}")
+    def image(sat: str, sector: str, key: str, ts: str, filename: str, conn=Conn):
         start = require_ts(ts)
         if conn is None:
             raise HTTPException(404)
@@ -152,7 +154,7 @@ def create_app(
             variant, version = "original", int(o.group(1))
         else:
             raise HTTPException(404)
-        row = db.get_product(conn, sat, sector, start, key)
+        row = db.get_product(conn, sat, sector, key, start)
         if row is None:
             raise HTTPException(404)
         if version != row["src_mtime_ns"]:
@@ -173,6 +175,44 @@ def create_app(
         if not real.startswith(real_root + os.sep) or not os.path.isfile(real):
             raise HTTPException(404)
         return FileResponse(real, media_type=media, headers={"Cache-Control": cache})
+
+    # ------------------------------------------------------------ shared page data
+
+    def check_date(date: str | None) -> str | None:
+        if not date:
+            return None
+        try:
+            date_cls.fromisoformat(date)
+        except ValueError:
+            raise HTTPException(422, "date must be YYYY-MM-DD") from None
+        return date
+
+    def require_product(conn, ref: db.SectorRef, key: str) -> sqlite3.Row:
+        """Newest visible image of ``key`` in a sector; 404 if the product has none."""
+        row = db.newest_product(conn, ref.satellite, ref.sector, key)
+        if row is None:
+            raise HTTPException(404, "unknown product")
+        return row
+
+    def product_history(conn, ref: db.SectorRef, key: str, date: str | None, page: int):
+        rows = db.list_product_images(
+            conn,
+            ref.satellite,
+            ref.sector,
+            key,
+            date=date,
+            limit=PAGE_SIZE + 1,
+            offset=(page - 1) * PAGE_SIZE,
+        )
+        return rows[:PAGE_SIZE], len(rows) > PAGE_SIZE
+
+    def age(row) -> float:
+        return clock() - parse_iso(row["start_time"]).timestamp()
+
+    def grouped(rows) -> list[tuple[str, list]]:
+        """Rows (already in display order) grouped by product kind, empty groups dropped."""
+        groups = [(KIND_LABELS[k], [r for r in rows if r["kind"] == k]) for k in KINDS]
+        return [(label, members) for label, members in groups if members]
 
     # ------------------------------------------------------------ JSON API
 
@@ -198,7 +238,7 @@ def create_app(
                     "satellite": row["satellite"],
                     "sector": row["sector"],
                     "scan_time": row["start_time"],
-                    "page_url": urls.scan_url(row, row["key"]),
+                    "page_url": urls.image_page_url(row),
                     "product": product_json(row),
                 }
             )
@@ -222,79 +262,70 @@ def create_app(
             ],
         }
 
-    def history_rows(conn, ref, date, product, page):
-        rows = db.list_scans(
-            conn,
-            ref.satellite,
-            ref.sector,
-            date=date,
-            product=product,
-            limit=PAGE_SIZE + 1,
-            offset=(page - 1) * PAGE_SIZE,
-        )
-        has_more = len(rows) > PAGE_SIZE
-        rows = rows[:PAGE_SIZE]
-        prods = db.products_for_scans(conn, [r["scan_id"] for r in rows])
-        items = []
-        for r in rows:
-            available = {p["key"]: p for p in prods.get(r["scan_id"], [])}
-            key = product if product in available else db.pick_product_key(
-                list(available), settings.default_product_keys
-            )
-            p = available[key]
-            merged = {**dict(r), **dict(p)}
-            items.append({"scan": r, "product": merged, "count": len(available)})
-        return items, has_more
+    @app.get("/api/{sat}/{sector}/products")
+    def api_products(sat: str, sector: str, conn=Conn):
+        ref = require_sector(conn, sat, sector)
+        return {
+            "satellite": ref.satellite,
+            "sector": ref.sector,
+            "products": [
+                {
+                    **{k: v for k, v in product_json(r).items() if k != "urls"},
+                    "history_url": urls.product_url(r),
+                    "newest": {
+                        "scan_time": r["start_time"],
+                        "page_url": urls.image_page_url(r),
+                        "urls": urls.image_urls(r),
+                    },
+                }
+                for r in db.sector_product_index(conn, ref.satellite, ref.sector)
+            ],
+        }
 
-    def check_date(date: str | None) -> str | None:
-        if not date:
-            return None
-        try:
-            date_cls.fromisoformat(date)
-        except ValueError:
-            raise HTTPException(422, "date must be YYYY-MM-DD") from None
-        return date
-
-    @app.get("/api/{sat}/{sector}/scans")
-    def api_scans(
+    @app.get("/api/{sat}/{sector}/products/{key}")
+    def api_product_images(
         sat: str,
         sector: str,
+        key: str,
         date: str | None = None,
-        product: str | None = None,
         page: int = Query(1, ge=1),
         conn=Conn,
     ):
         ref = require_sector(conn, sat, sector)
-        items, has_more = history_rows(conn, ref, check_date(date), product, page)
+        newest = require_product(conn, ref, key)
+        rows, has_more = product_history(conn, ref, key, check_date(date), page)
+        info = product_json(newest)
+        del info["urls"], info["width"], info["height"]
         return {
             "satellite": ref.satellite,
             "sector": ref.sector,
+            "product": info,
             "page": page,
             "has_more": has_more,
             "items": [
                 {
-                    "scan_time": i["scan"]["start_time"],
-                    "page_url": urls.scan_url(i["scan"], i["product"]["key"]),
-                    "product_count": i["count"],
-                    "preview": product_json(i["product"]),
+                    "scan_time": r["start_time"],
+                    "page_url": urls.image_page_url(r),
+                    "width": r["width"],
+                    "height": r["height"],
+                    "urls": urls.image_urls(r),
                 }
-                for i in items
+                for r in rows
             ],
         }
 
-    @app.get("/api/{sat}/{sector}/{ts}")
-    def api_scan(sat: str, sector: str, ts: str, conn=Conn):
+    @app.get("/api/{sat}/{sector}/times/{ts}")
+    def api_time(sat: str, sector: str, ts: str, conn=Conn):
         start = require_ts(ts)
-        scan = db.get_scan(conn, sat, sector, start) if conn is not None else None
-        if scan is None:
+        ref = require_sector(conn, sat, sector)
+        rows = db.products_at(conn, ref.satellite, ref.sector, start)
+        if not rows:
             raise HTTPException(404)
-        products = db.scan_products(conn, scan["scan_id"])
         return {
-            "satellite": scan["satellite"],
-            "sector": scan["sector"],
-            "scan_time": scan["start_time"],
-            "page_url": urls.scan_url(scan),
-            "products": [product_json({**dict(scan), **dict(p)}) for p in products],
+            "satellite": ref.satellite,
+            "sector": ref.sector,
+            "scan_time": start,
+            "products": [{**product_json(r), "page_url": urls.image_page_url(r)} for r in rows],
         }
 
     # ------------------------------------------------------------ HTML
@@ -319,61 +350,74 @@ def create_app(
         return templates.TemplateResponse(request, "_status.html", await status_context(conn))
 
     @app.get("/{sat}/{sector}/", response_class=HTMLResponse)
-    async def history(
-        request: Request,
-        sat: str,
-        sector: str,
-        date: str | None = None,
-        product: str | None = None,
-        page: int = Query(1, ge=1),
-        conn=Conn,
-    ):
+    async def sector_index(request: Request, sat: str, sector: str, conn=Conn):
         ref = require_sector(conn, sat, sector)
-        date = check_date(date)
-        product = product or None
-        items, has_more = history_rows(conn, ref, date, product, page)
+        rows = db.sector_product_index(conn, ref.satellite, ref.sector)
+        if not rows:
+            raise HTTPException(404, "no visible products")
         return templates.TemplateResponse(
             request,
-            "history.html",
+            "sector.html",
             {
                 "ref": ref,
-                "ref_row": {"sat_slug": ref.sat_slug, "sector_slug": ref.sector_slug},
-                "items": items,
-                "date": date or "",
-                "product": product or "",
-                "page": page,
-                "has_more": has_more,
-                "products": db.sector_products(conn, ref.satellite, ref.sector),
+                "groups": [
+                    (label, [{"row": r, "age": age(r)} for r in rs])
+                    for label, rs in grouped(rows)
+                ],
                 **(await status_context(conn)),
             },
         )
 
-    @app.get("/{sat}/{sector}/{ts}/", response_class=HTMLResponse)
-    async def scan_detail(
-        request: Request, sat: str, sector: str, ts: str, product: str | None = None, conn=Conn
+    @app.get("/{sat}/{sector}/{key}/", response_class=HTMLResponse)
+    async def product_history_page(
+        request: Request,
+        sat: str,
+        sector: str,
+        key: str,
+        date: str | None = None,
+        page: int = Query(1, ge=1),
+        conn=Conn,
     ):
-        start = require_ts(ts)
-        scan = db.get_scan(conn, sat, sector, start) if conn is not None else None
-        if scan is None:
-            raise HTTPException(404, "scan not found")
-        products = db.scan_products(conn, scan["scan_id"])
-        by_key = {p["key"]: p for p in products}
-        key = product if product in by_key else db.pick_product_key(
-            list(by_key), settings.default_product_keys
-        )
-        selected = {**dict(scan), **dict(by_key[key])}
-        older = db.neighbor_scan(conn, scan["satellite"], scan["sector"], start, key, "older")
-        newer = db.neighbor_scan(conn, scan["satellite"], scan["sector"], start, key, "newer")
+        ref = require_sector(conn, sat, sector)
+        newest = require_product(conn, ref, key)
+        date = check_date(date)
+        rows, has_more = product_history(conn, ref, key, date, page)
         return templates.TemplateResponse(
             request,
-            "detail.html",
+            "product.html",
             {
-                "scan": scan,
-                "products": products,
-                "selected": selected,
-                "key": key,
+                "ref": ref,
+                "product": newest,
+                "items": rows,
+                "date": date or "",
+                "page": page,
+                "has_more": has_more,
+                **(await status_context(conn)),
+            },
+        )
+
+    @app.get("/{sat}/{sector}/{key}/{ts}/", response_class=HTMLResponse)
+    async def image_page(request: Request, sat: str, sector: str, key: str, ts: str, conn=Conn):
+        start = require_ts(ts)
+        if conn is None:
+            raise HTTPException(404)
+        row = db.get_product(conn, sat, sector, key, start)
+        if row is None:
+            raise HTTPException(404, "no such image")
+        sat_name, sector_name = row["satellite"], row["sector"]
+        older = db.neighbor_image(conn, sat_name, sector_name, key, start, "older")
+        newer = db.neighbor_image(conn, sat_name, sector_name, key, start, "newer")
+        switch = db.nearest_images(conn, sat_name, sector_name, start)
+        lut = lut_file(key) if row["kind"] == "derived" else None
+        return templates.TemplateResponse(
+            request,
+            "image.html",
+            {
+                "s": row,
                 "older": older,
                 "newer": newer,
+                "groups": grouped(switch),
+                "color_scale": f"/static/lut/{lut}" if lut else None,
                 **(await status_context(conn)),
             },
         )

@@ -10,7 +10,8 @@ These are already in the SatDump output. Each is a candidate for its own change.
 - [ ] **DCS gauge data:** JSON messages from the 5 tracked DCPs (river/lake gauges, with name, lat/lon and sensor readings). Show them as charts. Niche, low–medium effort.
   - Don't trust SatDump's `data_values`: one message had the station coordinates under "Voltage - battery". Use `data_ascii` plus the DCP metadata instead.
   - Check first whether SatDump caps or rotates DCS output. `DCS/` held exactly 1,000 files covering about 17 days, which limits how much history is available.
-- [ ] **L2 products:** ACHA, ACHT, DSI, TPW, LST, SST (GOES-19 Full Disk, about 4.6 GB). The layout is similar to `IMAGES/`. Low effort now that the imagery pipeline exists.
+- [x] **L2 products:** ACHA, ACHT, DSI, TPW, LST, SST (GOES-19 Full Disk, about 4.6 GB). Done in the OpenSpec change `add-l2-products`: indexed under their sector as kind `derived`, colorized with SatDump's LUTs, and browsable product-first.
+  - Still open: the color scale has no units, because SatDump's output carries no calibration. Labels need NOAA's HRIT L2 quantization tables.
 - [ ] **EMWIN images:** about 30k GIF/JPG files (NWS radar; GOES, Himawari and Meteosat imagery). Low–medium effort.
 - [ ] **Admin messages:** NOAA channel notices. Seen during the data survey but not yet considered as a feature.
 
