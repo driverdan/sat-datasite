@@ -1,0 +1,392 @@
+"""SQLite index: connection helper, migrations and read queries."""
+
+from __future__ import annotations
+
+import sqlite3
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+BUSY_TIMEOUT_MS = 5000
+
+# Numbered migrations. Never edit an applied step; append a new one.
+MIGRATIONS: list[str] = [
+    # 1: initial schema
+    """
+    CREATE TABLE scans (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        satellite TEXT NOT NULL,
+        sector TEXT NOT NULL,
+        sat_slug TEXT NOT NULL,
+        sector_slug TEXT NOT NULL,
+        start_time TEXT NOT NULL,           -- ISO UTC, e.g. 2026-12-11T14:50:20Z
+        dir_relpath TEXT NOT NULL UNIQUE
+    );
+    CREATE INDEX scans_by_sector ON scans (satellite, sector, start_time DESC);
+    CREATE INDEX scans_by_slug ON scans (sat_slug, sector_slug, start_time);
+
+    CREATE TABLE products (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        scan_id INTEGER NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL,                 -- band | composite
+        key TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        band INTEGER,
+        src_relpath TEXT NOT NULL UNIQUE,
+        src_size INTEGER NOT NULL,
+        src_mtime_ns INTEGER NOT NULL,
+        width INTEGER,
+        height INTEGER,
+        status TEXT NOT NULL DEFAULT 'pending',   -- pending | processing | ready | error
+        attempts INTEGER NOT NULL DEFAULT 0,
+        worker_deaths INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at REAL NOT NULL DEFAULT 0,
+        last_error TEXT,
+        thumb_relpath TEXT,
+        display_relpath TEXT,
+        UNIQUE (scan_id, key)
+    );
+    CREATE INDEX products_by_key ON products (key, status, scan_id);
+    CREATE INDEX products_by_scan ON products (scan_id);
+    CREATE INDEX products_by_status ON products (status, next_attempt_at);
+
+    CREATE TABLE ingest_state (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    """,
+]
+
+
+def connect(path: Path | str, *, create: bool = True) -> sqlite3.Connection:
+    """Open the index. With ``create=False`` a missing file raises ``sqlite3.OperationalError``."""
+    path = Path(path)
+    if create:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None,
+                               check_same_thread=False)
+    else:
+        conn = sqlite3.connect(
+            f"file:{path}?mode=rw", uri=True, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None,
+            check_same_thread=False,
+        )
+    conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
+    conn.execute("PRAGMA foreign_keys = ON")
+    if create:
+        _enable_wal(conn)
+        conn.execute("PRAGMA synchronous = NORMAL")
+    return conn
+
+
+def _enable_wal(conn: sqlite3.Connection) -> None:
+    """Switch to WAL, retrying while another process holds the lock.
+
+    Changing the journal mode can fail with SQLITE_BUSY immediately (the busy handler is
+    not always invoked), which happens when web and ingest open a brand-new database at
+    the same moment.
+    """
+    deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000
+    delay = 0.01
+    while True:
+        try:
+            conn.execute("PRAGMA journal_mode = WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc) and "busy" not in str(exc):
+                raise
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(delay)
+            delay = min(delay * 2, 0.2)
+
+
+def migrate(conn: sqlite3.Connection) -> int:
+    """Apply pending migrations under ``BEGIN IMMEDIATE``; return the resulting schema version.
+
+    Safe to call concurrently from several processes: the write lock serializes them and
+    the loser sees the migrations already applied.
+    """
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")
+        row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+        current = row[0] or 0
+        for number, sql in enumerate(MIGRATIONS, start=1):
+            if number <= current:
+                continue
+            for statement in _split_sql(sql):
+                conn.execute(statement)
+            conn.execute("INSERT INTO schema_version (version) VALUES (?)", (number,))
+            current = number
+        conn.execute("COMMIT")
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    return current
+
+
+def _split_sql(script: str) -> list[str]:
+    return [s.strip() for s in script.split(";") if s.strip()]
+
+
+def schema_ready(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='products'"
+    ).fetchone()
+    return row is not None
+
+
+# ---------------------------------------------------------------- ingest state
+
+
+def set_state(conn: sqlite3.Connection, key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO ingest_state (key, value) VALUES (?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def get_state(conn: sqlite3.Connection, key: str) -> str | None:
+    row = conn.execute("SELECT value FROM ingest_state WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else None
+
+
+# ---------------------------------------------------------------- read queries
+
+VISIBLE = "p.status = 'ready'"
+
+PRODUCT_COLUMNS = """
+    p.id AS product_id, p.kind, p.key, p.display_name, p.description, p.band,
+    p.src_relpath, p.src_mtime_ns, p.width, p.height, p.thumb_relpath, p.display_relpath
+"""
+SCAN_COLUMNS = """
+    s.id AS scan_id, s.satellite, s.sector, s.sat_slug, s.sector_slug, s.start_time
+"""
+
+
+@dataclass(frozen=True)
+class SectorRef:
+    satellite: str
+    sector: str
+    sat_slug: str
+    sector_slug: str
+
+
+def sectors(conn: sqlite3.Connection) -> list[SectorRef]:
+    """Satellite/sector pairs that have at least one visible product."""
+    rows = conn.execute(
+        f"""
+        SELECT DISTINCT s.satellite, s.sector, s.sat_slug, s.sector_slug
+        FROM scans s
+        WHERE EXISTS (SELECT 1 FROM products p WHERE p.scan_id = s.id AND {VISIBLE})
+        ORDER BY s.satellite DESC, s.sector
+        """
+    ).fetchall()
+    return [SectorRef(*r) for r in rows]
+
+
+def find_sector(conn: sqlite3.Connection, sat_slug: str, sector_slug: str) -> SectorRef | None:
+    row = conn.execute(
+        "SELECT satellite, sector, sat_slug, sector_slug FROM scans "
+        "WHERE sat_slug = ? AND sector_slug = ? LIMIT 1",
+        (sat_slug, sector_slug),
+    ).fetchone()
+    return SectorRef(*row) if row else None
+
+
+def newest_product(
+    conn: sqlite3.Connection, satellite: str, sector: str, key: str
+) -> sqlite3.Row | None:
+    """Newest visible image of one product for a satellite/sector."""
+    return conn.execute(
+        f"""
+        SELECT {SCAN_COLUMNS}, {PRODUCT_COLUMNS}
+        FROM products p JOIN scans s ON s.id = p.scan_id
+        WHERE s.satellite = ? AND s.sector = ? AND p.key = ? AND {VISIBLE}
+        ORDER BY s.start_time DESC LIMIT 1
+        """,
+        (satellite, sector, key),
+    ).fetchone()
+
+
+def newest_any_product(conn: sqlite3.Connection, satellite: str, sector: str) -> sqlite3.Row | None:
+    return conn.execute(
+        f"""
+        SELECT {SCAN_COLUMNS}, {PRODUCT_COLUMNS}
+        FROM products p JOIN scans s ON s.id = p.scan_id
+        WHERE s.satellite = ? AND s.sector = ? AND {VISIBLE}
+        ORDER BY s.start_time DESC, p.kind DESC, p.key LIMIT 1
+        """,
+        (satellite, sector),
+    ).fetchone()
+
+
+def latest_default_images(
+    conn: sqlite3.Connection, default_keys: list[str]
+) -> list[sqlite3.Row]:
+    """Per satellite/sector: newest visible image of the first default key that has any image.
+
+    Falls back to the newest visible product of any kind if no default key is present.
+    """
+    result = []
+    for ref in sectors(conn):
+        row = None
+        for key in default_keys:
+            row = newest_product(conn, ref.satellite, ref.sector, key)
+            if row is not None:
+                break
+        if row is None:
+            row = newest_any_product(conn, ref.satellite, ref.sector)
+        if row is not None:
+            result.append(row)
+    return result
+
+
+def pick_product_key(available: list[str], default_keys: list[str]) -> str | None:
+    for key in default_keys:
+        if key in available:
+            return key
+    return sorted(available)[0] if available else None
+
+
+def list_scans(
+    conn: sqlite3.Connection,
+    satellite: str,
+    sector: str,
+    *,
+    date: str | None = None,
+    product: str | None = None,
+    limit: int = 48,
+    offset: int = 0,
+) -> list[sqlite3.Row]:
+    """Visible scans newest-first; ``date`` is ``YYYY-MM-DD`` (UTC); ``product`` filters by key."""
+    where = ["s.satellite = ?", "s.sector = ?"]
+    params: list = [satellite, sector]
+    if date:
+        where.append("substr(s.start_time, 1, 10) = ?")
+        params.append(date)
+    if product:
+        where.append(
+            f"EXISTS (SELECT 1 FROM products p WHERE p.scan_id = s.id AND p.key = ? AND {VISIBLE})"
+        )
+        params.append(product)
+    else:
+        where.append(f"EXISTS (SELECT 1 FROM products p WHERE p.scan_id = s.id AND {VISIBLE})")
+    params += [limit, offset]
+    return conn.execute(
+        f"""
+        SELECT {SCAN_COLUMNS} FROM scans s
+        WHERE {' AND '.join(where)}
+        ORDER BY s.start_time DESC LIMIT ? OFFSET ?
+        """,
+        params,
+    ).fetchall()
+
+
+def get_scan(
+    conn: sqlite3.Connection, sat_slug: str, sector_slug: str, start_time: str
+) -> sqlite3.Row | None:
+    return conn.execute(
+        f"""
+        SELECT {SCAN_COLUMNS} FROM scans s
+        WHERE s.sat_slug = ? AND s.sector_slug = ? AND s.start_time = ?
+          AND EXISTS (SELECT 1 FROM products p WHERE p.scan_id = s.id AND {VISIBLE})
+        """,
+        (sat_slug, sector_slug, start_time),
+    ).fetchone()
+
+
+def scan_products(conn: sqlite3.Connection, scan_id: int) -> list[sqlite3.Row]:
+    """Visible products of a scan: bands by number, then composites by name."""
+    return conn.execute(
+        f"""
+        SELECT {PRODUCT_COLUMNS} FROM products p
+        WHERE p.scan_id = ? AND {VISIBLE}
+        ORDER BY p.kind = 'composite', p.band, p.display_name
+        """,
+        (scan_id,),
+    ).fetchall()
+
+
+def products_for_scans(
+    conn: sqlite3.Connection, scan_ids: list[int]
+) -> dict[int, list[sqlite3.Row]]:
+    if not scan_ids:
+        return {}
+    marks = ",".join("?" * len(scan_ids))
+    rows = conn.execute(
+        f"""
+        SELECT p.scan_id, {PRODUCT_COLUMNS} FROM products p
+        WHERE p.scan_id IN ({marks}) AND {VISIBLE}
+        """,
+        scan_ids,
+    ).fetchall()
+    out: dict[int, list[sqlite3.Row]] = {}
+    for r in rows:
+        out.setdefault(r["scan_id"], []).append(r)
+    return out
+
+
+def neighbor_scan(
+    conn: sqlite3.Connection,
+    satellite: str,
+    sector: str,
+    start_time: str,
+    key: str,
+    direction: str,
+) -> sqlite3.Row | None:
+    """Nearest older (``direction='older'``) or newer scan containing visible product ``key``."""
+    op, order = ("<", "DESC") if direction == "older" else (">", "ASC")
+    return conn.execute(
+        f"""
+        SELECT {SCAN_COLUMNS} FROM scans s
+        WHERE s.satellite = ? AND s.sector = ? AND s.start_time {op} ?
+          AND EXISTS (SELECT 1 FROM products p WHERE p.scan_id = s.id AND p.key = ? AND {VISIBLE})
+        ORDER BY s.start_time {order} LIMIT 1
+        """,
+        (satellite, sector, start_time, key),
+    ).fetchone()
+
+
+def get_product(
+    conn: sqlite3.Connection, sat_slug: str, sector_slug: str, start_time: str, key: str
+) -> sqlite3.Row | None:
+    """A visible product by natural key."""
+    return conn.execute(
+        f"""
+        SELECT {SCAN_COLUMNS}, {PRODUCT_COLUMNS}
+        FROM products p JOIN scans s ON s.id = p.scan_id
+        WHERE s.sat_slug = ? AND s.sector_slug = ? AND s.start_time = ? AND p.key = ?
+          AND {VISIBLE}
+        """,
+        (sat_slug, sector_slug, start_time, key),
+    ).fetchone()
+
+
+def last_received(conn: sqlite3.Connection) -> dict[tuple[str, str], int]:
+    """Newest source mtime (ns) of any indexed file, per (satellite, sector)."""
+    rows = conn.execute(
+        """
+        SELECT s.satellite, s.sector, MAX(p.src_mtime_ns)
+        FROM products p JOIN scans s ON s.id = p.scan_id
+        GROUP BY s.satellite, s.sector
+        """
+    ).fetchall()
+    return {(r[0], r[1]): r[2] for r in rows}
+
+
+def sector_products(conn: sqlite3.Connection, satellite: str, sector: str) -> list[sqlite3.Row]:
+    """Distinct visible product keys of a satellite/sector with display names, bands first."""
+    return conn.execute(
+        f"""
+        SELECT p.key, p.kind, MIN(p.display_name) AS display_name, MIN(p.band) AS band
+        FROM products p JOIN scans s ON s.id = p.scan_id
+        WHERE s.satellite = ? AND s.sector = ? AND {VISIBLE}
+        GROUP BY p.key, p.kind
+        ORDER BY p.kind = 'composite', MIN(p.band), MIN(p.display_name)
+        """,
+        (satellite, sector),
+    ).fetchall()

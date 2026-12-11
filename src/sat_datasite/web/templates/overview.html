@@ -1,0 +1,9 @@
+{% extends "base.html" %}
+{% block title %}Latest imagery{% endblock %}
+{% block content %}
+  <h1>Latest imagery</h1>
+  <div id="overview" class="grid"
+       hx-get="/partials/overview" hx-trigger="every 60s" hx-swap="innerHTML">
+    {% include "_overview_entries.html" %}
+  </div>
+{% endblock %}

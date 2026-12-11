@@ -1,0 +1,32 @@
+[project]
+name = "sat-datasite"
+version = "0.1.0"
+description = "Web viewer for GOES imagery decoded by SatDump"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn>=0.30",
+    "jinja2>=3.1",
+    "pillow>=11.0",
+    "httpx>=0.27",
+    "pydantic-settings>=2.4",
+]
+
+[project.scripts]
+sat-datasite = "sat_datasite.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "respx>=0.21"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sat_datasite"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore:Using `httpx` with `starlette.testclient` is deprecated"]

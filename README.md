@@ -1,0 +1,137 @@
+# sat-datasite
+
+A web viewer for GOES imagery decoded by [SatDump](https://github.com/SatDump/SatDump) from a live GOES HRIT receiver.
+
+It has two processes, built from one Docker image:
+
+- **ingest** watches the SatDump output directory, which is mounted read-only. It indexes image products in SQLite and writes web-sized WebP derivatives to a cache volume.
+- **web** serves the pages, the image files and a JSON API. It also shows live receiver status from SatDump's built-in HTTP server.
+
+## Configuration
+
+All settings are environment variables with the `SATDS_` prefix.
+
+<!-- settings-table:start -->
+| Variable | Default | Meaning |
+|---|---|---|
+| `SATDS_DATA_DIR` | `/data` | SatDump output directory (the one that contains `IMAGES/`). Mounted read-only. |
+| `SATDS_CACHE_DIR` | `/cache` | Writable directory for derivatives (`<cache>/derivatives`). |
+| `SATDS_DB_PATH` | `/cache/index.sqlite3` | SQLite index database. |
+| `SATDS_SATDUMP_STATUS_URL` | `http://host.docker.internal:8080/api` | SatDump `--http_server` status endpoint. Never shown to clients. |
+| `SATDS_HOST` | `0.0.0.0` | Web server listen address. |
+| `SATDS_PORT` | `8000` | Web server listen port. |
+| `SATDS_POLL_SECONDS` | `15` | Seconds between ingest passes. |
+| `SATDS_SETTLE_SECONDS` | `30` | A file must be unmodified for this long before it is processed. |
+| `SATDS_RETRY_MAX_SECONDS` | `3600` | Cap on the backoff between retries of files that fail to decode. |
+| `SATDS_INGEST_WORKERS` | `4` | Worker processes for decoding and encoding images. |
+| `SATDS_THUMB_SIZE` | `400` | Longest edge of thumbnails, in pixels. |
+| `SATDS_DISPLAY_SIZE` | `2048` | Longest edge of display images, in pixels. |
+| `SATDS_DEFAULT_PRODUCTS` | `abi-false-color,band-13,band-2` | Product keys, in fallback order, shown on the overview. |
+| `SATDS_DELETE_GUARD_FRACTION` | `0.1` | Skip removals in a pass that would remove more than this fraction of indexed products. |
+| `SATDS_HEALTH_STALE_PASSES` | `8` | Ingest is unhealthy if no pass has completed within this many poll intervals. |
+| `SATDS_STALE_MINUTES_FULL_DISK` | `90` | A Full Disk feed is stale after this many minutes without a new file. |
+| `SATDS_STALE_MINUTES_MESOSCALE` | `45` | A Mesoscale feed is stale after this many minutes without a new file. |
+| `SATDS_STALE_MINUTES_GOES18_FULL_DISK` | `240` | The GOES-18 Full Disk feed is stale after this many minutes without a new file. |
+<!-- settings-table:end -->
+
+## Pages and API
+
+URLs use natural keys only (satellite, sector, scan time, product), so they stay valid after the index is rebuilt. Slugs are lowercase with hyphens, for example `goes-19` and `full-disk`. Scan times use the form `20261211T145020Z`.
+
+<!-- routes-table:start -->
+| Route | Returns |
+|---|---|
+| `GET /` | Latest image of each satellite/sector's default product. Refreshes every 60 s. |
+| `GET /{sat}/{sector}/` | Scan history, newest first. Query: `date=YYYY-MM-DD`, `product=<key>`, `page=N`. |
+| `GET /{sat}/{sector}/{ts}/` | Scan detail. Query: `product=<key>`. Older and newer links skip scans that don't have that product. |
+| `GET /img/{sat}/{sector}/{ts}/{key}/{thumb,display}.{version}.webp` | Derivative image, cached for a year (`immutable`). An out-of-date version redirects (302) to the current one. |
+| `GET /img/{sat}/{sector}/{ts}/{key}/original.{version}.png` | Original PNG, byte-identical. Cached for one day. |
+| `GET /api/latest` | JSON: latest default-product image per satellite/sector. |
+| `GET /api/{sat}/{sector}/scans` | JSON: paginated scans. Same query parameters as the history page. |
+| `GET /api/{sat}/{sector}/{ts}` | JSON: a scan's products with thumbnail, display and original URLs. |
+| `GET /api/status` | JSON: receiver lock state, SNR, BER, and last-received time and stale flag per satellite/sector. |
+| `GET /partials/overview`, `GET /partials/status` | HTML fragments used for auto-refresh. |
+| `GET /healthz` | `200` when the index database can be read, otherwise `503`. |
+<!-- routes-table:end -->
+
+Product keys are `band-<n>` for single ABI bands. For composites, the key is a slug of the composite name, such as `abi-false-color`. `{version}` is the source file's modification time in nanoseconds. Clients should take image URLs from the pages or the API instead of building them.
+
+## Deployment
+
+You need Docker with Compose v2.24 or newer, and SatDump running on the same host with `--http_server 0.0.0.0:8080`.
+
+1. Create the env file and point it at the SatDump output directory, as an absolute path:
+
+   ```sh
+   cp .env.example .env
+   # edit .env: SATDUMP_OUTPUT=/home/<you>/live_output, and optionally SATDS_PORT
+   ```
+
+   If `SATDUMP_OUTPUT` is unset or the path doesn't exist, Compose refuses to start. It never mounts an empty directory in its place. Set `APP_UID`/`APP_GID` to a user that can read the SatDump files (default 1000).
+
+2. Build and start:
+
+   ```sh
+   docker compose up -d --build
+   docker compose ps          # both services should become "healthy"
+   ```
+
+   The web UI is at `http://<host>:${SATDS_PORT:-8000}/`.
+
+3. Watch the first backfill:
+
+   ```sh
+   docker compose logs -f ingest
+   ```
+
+   Every pass logs a line like `pass done in 0.12s: new=0 changed=0 removed=0 ... ready=1234/28000 pending=26766 ...`. Newest scans are processed first, so the site is useful long before the backfill finishes.
+
+### What runs
+
+- `web` serves the UI and API. It reaches SatDump's status endpoint via `host.docker.internal` (the `host-gateway` mapping), which requires the host firewall to allow container traffic to port 8080.
+- `ingest` walks `/data/IMAGES` every `SATDS_POLL_SECONDS`, and writes derivatives and the index to the `satds-cache` volume. It is limited to 4 CPUs, 2 GB of memory and a low block-I/O weight, so the backfill doesn't starve the live SatDump decoder. A stop signal lets in-flight images finish (up to 20 s); anything left over is requeued.
+- Health checks: `web` uses `GET /healthz`. `ingest` uses `sat-datasite ingest-health`, which fails if no pass has completed in `SATDS_HEALTH_STALE_PASSES × SATDS_POLL_SECONDS`.
+
+### Delete guard
+
+When source files disappear (for example after you delete old SatDump output), ingest removes them from the index and deletes their derivatives. It skips all removals in a pass when:
+
+- `IMAGES/`, or the satellite/sector directory holding them, is missing or unreadable, or
+- more than `SATDS_DELETE_GUARD_FRACTION` (default 10%) of indexed products would be removed at once.
+
+When this happens, the log shows `delete guard: N of M indexed products are missing ...`. If the deletion was intentional, allow it for one run:
+
+```sh
+docker compose stop ingest
+docker compose run --rm -e SATDS_DELETE_GUARD_FRACTION=1 ingest ingest --once
+docker compose start ingest
+```
+
+### Reset
+
+```sh
+docker compose down -v     # removes the index and derivatives volume; source data is never touched
+docker compose up -d       # rebuilds everything; page and image URLs stay the same
+```
+
+## Measured on the reference station
+
+These were measured on 2026-12-11: GOES-East HRIT through an RTL-SDR, with SatDump on the same 24-core host, about 150 GB of output and 28,563 PNGs. Ingest ran with the default `SATDS_INGEST_WORKERS=4` and Compose limits of 4 CPUs and 2 GB.
+
+| Measure | Result |
+|---|---|
+| Full backfill | 28,563 products in 53 min (about 9 images/s), 0 errors, ingest peak memory about 0.5 GB |
+| Derivative cache | 6.0 GB (about 4% of source) |
+| Full tree walk per pass | about 0.5 s |
+| New file → visible in API | 31–32 s (30 s settle interval + about 2 s processing) |
+
+SatDump's decoder was sampled every 10 s from `:8080/api`, during the backfill and for 30 minutes afterwards as the no-load baseline. The baseline was taken after the backfill rather than before it, because the backfill began as soon as the stack started.
+
+| SatDump | During backfill (53 min) | Baseline (30 min) |
+|---|---|---|
+| Median Viterbi BER | 0.0332 | 0.0344 |
+| p95 Viterbi BER | 0.0491 | 0.0565 |
+| Median SNR | 4.63 dB | 4.54 dB |
+| Lock losses | 0 | 0 |
+
+Median BER under load was within 4% of the baseline, inside the ±20% acceptance limit, with no lock losses, so the default worker count is safe on this host.

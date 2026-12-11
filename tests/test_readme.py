@@ -1,0 +1,82 @@
+"""Keep README documentation in sync with the code."""
+
+import re
+from pathlib import Path
+
+from sat_datasite.config import Settings
+
+README = Path(__file__).resolve().parent.parent / "README.md"
+
+
+def _settings_rows() -> dict[str, str]:
+    text = README.read_text()
+    block = text.split("<!-- settings-table:start -->")[1].split("<!-- settings-table:end -->")[0]
+    rows = {}
+    for m in re.finditer(r"^\| `SATDS_([A-Z0-9_]+)` \| `([^`]*)` \|", block, re.M):
+        rows[m.group(1).lower()] = m.group(2)
+    return rows
+
+
+def _fmt(value) -> str:
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return str(value)
+
+
+def test_settings_table_matches_settings_class(monkeypatch):
+    import os
+
+    for key in list(os.environ):
+        if key.startswith("SATDS_"):
+            monkeypatch.delenv(key)
+    rows = _settings_rows()
+    defaults = Settings()
+    fields = set(Settings.model_fields)
+    assert set(rows) == fields, f"README vs Settings mismatch: {set(rows) ^ fields}"
+    for name, documented in rows.items():
+        assert documented == _fmt(getattr(defaults, name)), name
+
+
+ROUTE_EXAMPLES = {
+    "GET /": "/",
+    "GET /{sat}/{sector}/": "/goes-19/full-disk/?date=2026-12-11&product=band-13&page=1",
+    "GET /{sat}/{sector}/{ts}/": "/goes-19/full-disk/20261211T100020Z/?product=band-13",
+    "GET /api/latest": "/api/latest",
+    "GET /api/{sat}/{sector}/scans": "/api/goes-19/full-disk/scans?product=band-13",
+    "GET /api/{sat}/{sector}/{ts}": "/api/goes-19/full-disk/20261211T100020Z",
+    "GET /api/status": "/api/status",
+    "GET /partials/overview": "/partials/overview",
+    "GET /partials/status": "/partials/status",
+    "GET /healthz": "/healthz",
+}
+
+
+def _documented_routes() -> list[str]:
+    text = README.read_text()
+    block = text.split("<!-- routes-table:start -->")[1].split("<!-- routes-table:end -->")[0]
+    routes = []
+    for cell in re.findall(r"^\| ([^|]+) \|", block, re.M):
+        routes += re.findall(r"`(GET [^`]+)`", cell)
+    return routes
+
+
+def test_documented_routes_respond(settings):
+    from fastapi.testclient import TestClient
+
+    from sat_datasite.web.app import create_app
+    from tests.test_web import FakeStatus, ingest
+
+    ingest(settings)
+    routes = _documented_routes()
+    assert routes, "no routes documented"
+    with TestClient(create_app(settings, status_client=FakeStatus())) as client:
+        latest = client.get("/api/latest").json()["items"][0]["product"]["urls"]
+        for route in routes:
+            if route.startswith("GET /img/"):
+                url = latest["original"] if "original" in route else latest["thumb"]
+                stale = re.sub(r"\.\d+\.(webp|png)$", r".1.\1", url)
+                assert client.get(url).status_code == 200, route
+                assert client.get(stale, follow_redirects=False).status_code == 302, route
+                continue
+            assert route in ROUTE_EXAMPLES, f"add an example for documented route {route}"
+            assert client.get(ROUTE_EXAMPLES[route]).status_code == 200, route

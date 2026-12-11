@@ -1,0 +1,69 @@
+# sat-datasite: web + ingest from one image. Copy .env.example to .env and set SATDUMP_OUTPUT.
+x-app: &app
+  image: sat-datasite:latest
+  build:
+    context: .
+    args:
+      UID: ${APP_UID:-1000}
+      GID: ${APP_GID:-1000}
+  env_file:
+    - path: .env
+      required: false
+  restart: unless-stopped
+  volumes:
+    # SatDump output, read-only. The host path must already exist: Compose fails
+    # instead of silently mounting an empty directory.
+    - type: bind
+      source: ${SATDUMP_OUTPUT:?set SATDUMP_OUTPUT in .env to the SatDump output directory}
+      target: /data
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: volume
+      source: satds-cache
+      target: /cache
+
+x-paths: &paths
+  # Fixed in-container paths; override the host side with SATDUMP_OUTPUT instead.
+  SATDS_DATA_DIR: /data
+  SATDS_CACHE_DIR: /cache
+  SATDS_DB_PATH: /cache/index.sqlite3
+
+services:
+  web:
+    <<: *app
+    command: ["web"]
+    environment:
+      <<: *paths
+      SATDS_PORT: "8000"
+    ports:
+      - "${SATDS_PORT:-8000}:8000"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  ingest:
+    <<: *app
+    command: ["ingest"]
+    environment:
+      <<: *paths
+    # Keep the backfill from starving the live SatDump decoder on the same host.
+    cpus: 4
+    mem_limit: 2g
+    blkio_config:
+      weight: 100
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "sat-datasite", "ingest-health"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+volumes:
+  satds-cache:

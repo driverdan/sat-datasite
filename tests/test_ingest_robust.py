@@ -1,0 +1,385 @@
+"""Ingest robustness: derivatives, errors, replacement, removal guard, pool, recovery, health."""
+
+import hashlib
+import logging
+import os
+import shutil
+from concurrent.futures import Future
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+from sat_datasite import db
+from sat_datasite.derivatives import Job, make_derivatives
+from sat_datasite.ingest import (
+    InlineExecutor,
+    Ingestor,
+    MAX_WORKER_DEATHS,
+    ingest_health,
+    process_pool_factory,
+)
+from tests.conftest import NOW, OLD_MTIME, make_settings, write_png, write_truncated_png
+
+FD10 = ("GOES-19", "Full Disk", "2026-12-11_10-00-20")
+FD11 = ("GOES-19", "Full Disk", "2026-12-11_10-10-20")
+CORRUPT = "IMAGES/GOES-19/Full Disk/2026-12-11_10-20-20/G19_13_20261211T102020Z.png"
+
+
+def inline(settings, clock=lambda: NOW, **kw):
+    return Ingestor(settings, clock=clock, executor_factory=lambda n: InlineExecutor(), **kw)
+
+
+def row(settings, relpath):
+    conn = db.connect(settings.db_path)
+    r = conn.execute("SELECT * FROM products WHERE src_relpath = ?", (relpath,)).fetchone()
+    conn.close()
+    return dict(r) if r else None
+
+
+def process_all(ing):
+    while ing.fill():
+        ing.collect(None)
+
+
+# ------------------------------------------------------------------ 5.1 derivatives
+
+
+def _job(tmp_path, src, thumb=400, display=2048):
+    return Job(1, str(src), os.stat(src).st_mtime_ns, str(tmp_path / "out"), "k", thumb, display)
+
+
+def test_large_source_downscaled_and_untouched(tmp_path):
+    src = write_png(tmp_path / "big.png", size=(5424, 5424), mode="L")
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()
+    res = make_derivatives(_job(tmp_path, src))
+    assert (res.width, res.height) == (5424, 5424)
+    assert Image.open(res.paths["thumb"]).size == (400, 400)
+    assert Image.open(res.paths["display"]).size == (2048, 2048)
+    assert hashlib.sha256(src.read_bytes()).hexdigest() == digest
+    assert not list((tmp_path / "out").glob("*.tmp"))
+
+
+def test_small_source_not_upscaled(tmp_path):
+    src = write_png(tmp_path / "meso.png", size=(500, 500), mode="RGB")
+    res = make_derivatives(_job(tmp_path, src))
+    assert Image.open(res.paths["thumb"]).size == (400, 400)
+    assert Image.open(res.paths["display"]).size == (500, 500)
+
+
+def test_rgba_alpha_preserved(tmp_path):
+    src = write_png(tmp_path / "t.png", size=(600, 300), mode="RGBA")
+    res = make_derivatives(_job(tmp_path, src))
+    for p in res.paths.values():
+        assert Image.open(p).mode == "RGBA"
+    assert Image.open(res.paths["thumb"]).size == (400, 200)
+
+
+def test_derivative_paths_are_versioned(tmp_path):
+    src = write_png(tmp_path / "v.png")
+    job = _job(tmp_path, src)
+    res = make_derivatives(job)
+    assert str(job.src_mtime_ns) in Path(res.paths["thumb"]).name
+
+
+# ------------------------------------------------------------------ 5.2 decode errors
+
+
+def test_corrupt_file_backoff_and_cap(settings):
+    now = [float(NOW)]
+    ing = inline(settings, clock=lambda: now[0])
+    ing.walk_and_index()
+    process_all(ing)
+    r = row(settings, CORRUPT)
+    assert (r["status"], r["attempts"]) == ("error", 1)
+    assert r["next_attempt_at"] == pytest.approx(NOW + 60)
+    ready = ing.conn.execute("SELECT COUNT(*) FROM products WHERE status='ready'").fetchone()[0]
+    assert ready == 9  # everything else ingested normally
+
+    now[0] = NOW + 30
+    assert ing.fill() == 0  # not retried before backoff expires
+
+    now[0] = NOW + 61
+    process_all(ing)
+    r = row(settings, CORRUPT)
+    assert r["attempts"] == 2
+    assert r["next_attempt_at"] == pytest.approx(NOW + 61 + 120)
+
+    assert ing.backoff(30) == settings.retry_max_seconds
+    assert all(ing.backoff(n) <= settings.retry_max_seconds for n in range(1, 40))
+    ing.close()
+
+
+def test_error_attempts_reset_when_file_changes(settings, tree):
+    ing = inline(settings)
+    ing.walk_and_index()
+    process_all(ing)
+    write_png(tree.root / CORRUPT, mtime=OLD_MTIME + 100)
+    ing.walk_and_index()
+    r = row(settings, CORRUPT)
+    assert (r["status"], r["attempts"]) == ("pending", 0)
+    process_all(ing)
+    assert row(settings, CORRUPT)["status"] == "ready"
+    ing.close()
+
+
+# ------------------------------------------------------------------ 5.3 replaced source
+
+
+def test_replaced_source_regenerates(settings, tree):
+    rel = "IMAGES/GOES-19/Full Disk/2026-12-11_10-00-20/G19_13_20261211T100020Z.png"
+    ing = inline(settings)
+    ing.walk_and_index()
+    process_all(ing)
+    old = row(settings, rel)
+    old_thumb = settings.cache_dir / old["thumb_relpath"]
+    assert old_thumb.exists()
+    write_png(tree.root / rel, size=(80, 80), mtime=OLD_MTIME + 7)
+    ing.walk_and_index()
+    process_all(ing)
+    new = row(settings, rel)
+    assert new["status"] == "ready"
+    assert new["thumb_relpath"] != old["thumb_relpath"]
+    assert str((OLD_MTIME + 7) * 10**9) in new["thumb_relpath"]
+    assert (settings.cache_dir / new["thumb_relpath"]).exists()
+    assert not old_thumb.exists()
+    ing.close()
+
+
+# ------------------------------------------------------------------ 5.4 removal + guard
+
+
+def _ready_all(settings):
+    ing = inline(settings)
+    ing.walk_and_index()
+    process_all(ing)
+    return ing
+
+
+def test_deleted_scan_dir_removed_with_derivatives(settings, tree):
+    ing = _ready_all(settings)
+    victim = tree.scan(*FD11)
+    thumbs = [
+        settings.cache_dir / r[0]
+        for r in ing.conn.execute(
+            "SELECT thumb_relpath FROM products WHERE src_relpath LIKE ?", (f"%{FD11[2]}%",)
+        )
+    ]
+    assert thumbs and all(t.exists() for t in thumbs)
+    shutil.rmtree(victim)
+    stats = ing.walk_and_index()
+    assert stats.removed == 3
+    assert not any(t.exists() for t in thumbs)
+    assert (
+        ing.conn.execute("SELECT COUNT(*) FROM scans WHERE dir_relpath LIKE ?", (f"%{FD11[2]}",))
+        .fetchone()[0]
+        == 0
+    )
+    ing.close()
+
+
+def test_empty_images_dir_removes_nothing(settings, tree, caplog):
+    ing = _ready_all(settings)
+    before = ing.conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+    shutil.move(tree.images, tree.root / "IMAGES.moved")
+    tree.images.mkdir()
+    with caplog.at_level(logging.WARNING):
+        stats = ing.walk_and_index()
+    assert stats.removed == 0
+    assert ing.conn.execute("SELECT COUNT(*) FROM products").fetchone()[0] == before
+    assert "missing or unreadable" in caplog.text
+    ing.close()
+
+
+def test_missing_images_dir_removes_nothing_and_warns(settings, tree, caplog):
+    ing = _ready_all(settings)
+    before = ing.conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+    shutil.move(tree.images, tree.root / "IMAGES.moved")
+    with caplog.at_level(logging.WARNING):
+        ing.walk_and_index()
+    assert ing.conn.execute("SELECT COUNT(*) FROM products").fetchone()[0] == before
+    assert "IMAGES" in caplog.text
+    ing.close()
+
+
+def test_missing_sector_dir_keeps_rows(settings, tree):
+    ing = _ready_all(settings)
+    shutil.rmtree(tree.images / "GOES-19" / "Mesoscale 1")
+    stats = ing.walk_and_index()
+    assert stats.removed == 0
+    n = ing.conn.execute(
+        "SELECT COUNT(*) FROM products p JOIN scans s ON s.id=p.scan_id WHERE s.sector='Mesoscale 1'"
+    ).fetchone()[0]
+    assert n == 2
+    ing.close()
+
+
+def test_delete_guard_blocks_large_removal(tmp_path, tree, caplog):
+    settings = make_settings(tmp_path, tree.root, delete_guard_fraction=0.1)
+    ing = _ready_all(settings)
+    shutil.rmtree(tree.scan(*FD11))  # 3 of 10 products = 30% > 10%
+    with caplog.at_level(logging.WARNING):
+        stats = ing.walk_and_index()
+    assert stats.removed == 0 and stats.removal_skipped == 3
+    assert "SATDS_DELETE_GUARD_FRACTION" in caplog.text
+    ing.close()
+
+
+# ------------------------------------------------------------------ 5.5 pool + ordering
+
+
+def test_newest_scan_processed_first(settings):
+    order = []
+
+    def recording(job):
+        order.append(job.src_path)
+        return make_derivatives(job)
+
+    ing = inline(settings, job_fn=recording)
+    ing.walk_and_index()
+    process_all(ing)
+    scan_times = [
+        ing.conn.execute(
+            "SELECT s.start_time FROM products p JOIN scans s ON s.id=p.scan_id WHERE src_relpath=?",
+            (str(Path(p).relative_to(settings.data_dir)),),
+        ).fetchone()[0]
+        for p in order
+    ]
+    assert scan_times == sorted(scan_times, reverse=True)
+    ing.close()
+
+
+def test_in_flight_bounded_by_capacity(settings):
+    ing = inline(settings)
+    ing.walk_and_index()
+    jobs = ing.due_jobs(ing.capacity)
+    assert len(jobs) == 2 * settings.ingest_workers
+    ing.close()
+
+
+def test_real_process_pool(settings):
+    ing = Ingestor(settings, clock=lambda: NOW, executor_factory=process_pool_factory)
+    ing.run_once()
+    conn = db.connect(settings.db_path)
+    assert conn.execute("SELECT COUNT(*) FROM products WHERE status='ready'").fetchone()[0] == 9
+
+
+# ------------------------------------------------------------------ 5.6 crash + shutdown
+
+
+def crash_once_job(job):
+    marker = Path(job.src_path + ".crashonce")
+    if marker.exists():
+        marker.unlink()
+        os._exit(1)
+    return make_derivatives(job)
+
+
+def always_crash_job(job):
+    os._exit(1)
+
+
+def test_worker_crash_recovers(settings, tree):
+    rel = "IMAGES/GOES-19/Full Disk/2026-12-11_10-00-20/G19_13_20261211T100020Z.png"
+    (tree.root / (rel + ".crashonce")).write_text("x")
+    ing = Ingestor(
+        settings, clock=lambda: NOW, executor_factory=process_pool_factory, job_fn=crash_once_job
+    )
+    ing.run_once()
+    r = row(settings, rel)
+    assert r["status"] == "ready"
+    assert r["worker_deaths"] >= 1
+    Image.open(settings.cache_dir / r["thumb_relpath"]).verify()
+
+
+def test_repeated_worker_death_marks_error(tmp_path, tree):
+    settings = make_settings(tmp_path, tree.root, ingest_workers=1)
+    # Only one product, so every death is attributable to it.
+    for p in list(tree.images.rglob("*.png")):
+        if p.name != "G18_13_20261211T095021Z.png":
+            p.unlink()
+    ing = Ingestor(
+        settings, clock=lambda: NOW, executor_factory=process_pool_factory, job_fn=always_crash_job
+    )
+    ing.run_once()
+    r = row(settings, "IMAGES/GOES-18/Full Disk/2026-12-11_09-50-21/G18_13_20261211T095021Z.png")
+    assert r["status"] == "error"
+    assert r["worker_deaths"] == MAX_WORKER_DEATHS
+
+
+def test_startup_cleans_tmp_and_resets_processing(settings):
+    ing = _ready_all(settings)
+    rel = "IMAGES/GOES-19/Full Disk/2026-12-11_10-00-20/G19_13_20261211T100020Z.png"
+    r = row(settings, rel)
+    # Simulate a crash mid-encode: row left 'processing', a partial .tmp on disk.
+    ing.conn.execute(
+        "UPDATE products SET status='processing', thumb_relpath=NULL, display_relpath=NULL "
+        "WHERE src_relpath=?",
+        (rel,),
+    )
+    tmp = settings.cache_dir / (r["thumb_relpath"] + ".tmp")
+    tmp.write_bytes(b"partial")
+    ing.close()
+    assert row(settings, rel)["status"] != "ready"  # not visible while incomplete
+
+    ing2 = inline(settings)
+    assert not tmp.exists()
+    assert row(settings, rel)["status"] == "pending"
+    # orphaned derivative from the reset row is cleaned up too
+    assert not (settings.cache_dir / r["thumb_relpath"]).exists()
+    ing2.run_once()
+    r2 = row(settings, rel)
+    assert r2["status"] == "ready"
+    Image.open(settings.cache_dir / r2["thumb_relpath"]).verify()
+
+
+def test_drain_requeues_unfinished(settings):
+    ing = inline(settings)
+    ing.walk_and_index()
+    job = ing.due_jobs(1)[0]
+    ing.conn.execute("UPDATE products SET status='processing' WHERE id=?", (job.product_id,))
+    ing.in_flight[Future()] = job  # never completes
+    ing.stop_event.set()
+    assert ing.fill() == 0  # no new submissions after stop
+    ing.drain(grace=0.1)
+    status = ing.conn.execute("SELECT status FROM products WHERE id=?", (job.product_id,)).fetchone()[0]
+    assert status == "pending"
+    ing.close()
+
+
+# ------------------------------------------------------------------ 5.7 restart
+
+
+def test_restart_does_not_regenerate(settings):
+    inline(settings).run_once()
+    conn = db.connect(settings.db_path)
+    paths = [
+        settings.cache_dir / r[0]
+        for r in conn.execute("SELECT thumb_relpath FROM products WHERE status='ready'")
+    ]
+    mtimes = {p: p.stat().st_mtime_ns for p in paths}
+    calls = []
+
+    def counting(job):
+        calls.append(job)
+        return make_derivatives(job)
+
+    inline(settings, job_fn=counting).run_once()
+    assert calls == []
+    assert {p: p.stat().st_mtime_ns for p in paths} == mtimes
+
+
+# ------------------------------------------------------------------ 5.8 health
+
+
+def test_ingest_health(settings):
+    ok, msg = ingest_health(settings)
+    assert not ok and "not found" in msg
+    ing = inline(settings)
+    ing.walk_and_index()
+    ing.close()
+    ok, _ = ingest_health(settings, now=NOW + 10)
+    assert ok
+    limit = settings.health_stale_passes * settings.poll_seconds
+    ok, msg = ingest_health(settings, now=NOW + limit + 1)
+    assert not ok and "unhealthy" in msg

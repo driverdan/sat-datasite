@@ -1,0 +1,16 @@
+{% if not entries %}
+  <p class="empty">No imagery has been ingested yet. New images appear here once the ingest worker has processed them.</p>
+{% endif %}
+{% for e in entries %}
+  {% set r = e.row %}
+  <article class="card" data-sector="{{ r.sat_slug }}/{{ r.sector_slug }}">
+    <a href="{{ scan_url(r, r.key) }}">
+      <img src="{{ image_url(r, 'thumb') }}" alt="{{ r.satellite }} {{ r.sector }}, {{ r.display_name }}">
+    </a>
+    <div class="caption">
+      <h2><a href="{{ sector_url(r) }}">{{ r.satellite }} · {{ r.sector }}</a></h2>
+      <div>{{ r.display_name }}</div>
+      <div class="muted"><time datetime="{{ r.start_time }}">{{ utc_label(r.start_time) }}</time> · {{ humanize_age(e.age) }}</div>
+    </div>
+  </article>
+{% endfor %}

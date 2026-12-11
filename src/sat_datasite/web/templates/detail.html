@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}{{ scan.satellite }} {{ scan.sector }} {{ scan.start_time }}{% endblock %}
+{% block content %}
+  <nav class="crumbs"><a href="/">Latest</a> › <a href="{{ sector_url(scan, product=key) }}">{{ scan.satellite }} · {{ scan.sector }}</a></nav>
+  <h1>{{ scan.satellite }} · {{ scan.sector }}</h1>
+  <p class="muted"><time datetime="{{ scan.start_time }}">{{ utc_label(scan.start_time) }}</time></p>
+  <div class="detail">
+    <figure class="viewer">
+      <a href="{{ image_url(selected, 'original') }}" title="Open full resolution">
+        <img src="{{ image_url(selected, 'display') }}" alt="{{ selected.display_name }}">
+      </a>
+      <figcaption>
+        <strong>{{ selected.display_name }}</strong>
+        {% if selected.description %}– {{ selected.description }}{% endif %}
+        · {{ selected.width }}×{{ selected.height }}
+        · <a href="{{ image_url(selected, 'original') }}" class="full-res">full resolution (PNG)</a>
+      </figcaption>
+      <div class="pager">
+        {% if older %}<a rel="prev" class="older" href="{{ scan_url(older, key) }}">← older ({{ utc_label(older.start_time) }})</a>{% else %}<span class="muted">no older scan with this product</span>{% endif %}
+        {% if newer %}<a rel="next" class="newer" href="{{ scan_url(newer, key) }}">newer ({{ utc_label(newer.start_time) }}) →</a>{% else %}<span class="muted">no newer scan with this product</span>{% endif %}
+      </div>
+    </figure>
+    <nav class="products">
+      <h2>Products</h2>
+      <ul>
+        {% for p in products %}
+          <li{% if p.key == key %} class="selected" aria-current="true"{% endif %}>
+            <a href="{{ scan_url(scan, p.key) }}">{{ p.display_name }}</a>
+            {% if p.description %}<span class="muted">{{ p.description }}</span>{% endif %}
+          </li>
+        {% endfor %}
+      </ul>
+    </nav>
+  </div>
+{% endblock %}

@@ -1,0 +1,26 @@
+<div class="receiver {% if not receiver.available %}unavailable{% elif receiver.locked %}locked{% else %}unlocked{% endif %}">
+  <span class="dot"></span>
+  {% if not receiver.available %}
+    <strong>Receiver: unavailable</strong>
+  {% elif receiver.locked %}
+    <strong>Receiver: locked</strong>
+  {% else %}
+    <strong>Receiver: not locked</strong>
+    <span class="muted">({{ receiver.deframer_state }})</span>
+  {% endif %}
+  {% if receiver.available %}
+    <span class="metric">SNR {{ "%.1f"|format(receiver.snr_db) }} dB</span>
+    <span class="metric">peak {{ "%.1f"|format(receiver.peak_snr_db) }} dB</span>
+    <span class="metric">BER {{ "%.4f"|format(receiver.viterbi_ber) }}</span>
+    <span class="metric">offset {{ "%.0f"|format(receiver.freq_offset_hz) }} Hz</span>
+  {% endif %}
+</div>
+<ul class="feeds">
+  {% for f in feeds %}
+    <li class="{{ 'stale' if f.stale else 'fresh' }}">
+      <a href="{{ sector_url({'sat_slug': f.sat_slug, 'sector_slug': f.sector_slug}) }}">{{ f.satellite }} {{ f.sector }}</a>
+      <span class="muted">last file {{ humanize_age(f.age_seconds) }}</span>
+      {% if f.stale %}<span class="badge">stale</span>{% endif %}
+    </li>
+  {% endfor %}
+</ul>
