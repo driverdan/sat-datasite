@@ -11,6 +11,8 @@ main { padding: 1rem 1.5rem 2rem; max-width: 1600px; margin: 0 auto; }
 header.site { display: flex; gap: 1rem; align-items: baseline; padding: .75rem 1.5rem; border-bottom: 1px solid var(--border); }
 .brand { font-weight: 700; font-size: 1.15rem; color: var(--fg); }
 .tagline, .muted { color: var(--muted); }
+.site-nav { display: flex; gap: 1rem; }
+.site-nav a { color: var(--accent); }
 footer.site { color: var(--muted); font-size: .85rem; padding: 1rem 1.5rem; border-top: 1px solid var(--border); }
 h1 { font-size: 1.4rem; margin: .5rem 0 1rem; }
 h2 { font-size: 1rem; margin: 0; }
@@ -34,6 +36,7 @@ h2 { font-size: 1rem; margin: 0; }
 @media (max-width: 900px) { .detail { grid-template-columns: 1fr; } }
 .viewer { margin: 0; }
 .viewer img { display: block; width: 100%; max-height: 85vh; object-fit: contain; background: #000; border-radius: 6px; }
+.viewer.natural img { width: auto; max-width: 100%; height: auto; }
 .viewer figcaption { margin-top: .5rem; }
 .pager { display: flex; justify-content: space-between; gap: 1rem; margin-top: 1rem; }
 .products ul { list-style: none; padding: 0; margin: .5rem 0; }

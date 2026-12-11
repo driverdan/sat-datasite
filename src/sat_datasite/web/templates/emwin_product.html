@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}{{ product.name }} · EMWIN history{% endblock %}
+{% block content %}
+  <nav class="crumbs"><a href="/emwin/">EMWIN</a> › {{ product.subject }}</nav>
+  <h1>{{ product.name }}</h1>
+  <form class="filters" method="get">
+    <label>Date (UTC) <input type="date" name="date" value="{{ date }}"></label>
+    <button type="submit">Filter</button>
+  </form>
+  {% if not items %}<p class="empty">No images match.</p>{% endif %}
+  <div class="grid small">
+    {% for e in items %}
+      <article class="card">
+        <a href="{{ emwin_image_page_url(e) }}">
+          <img src="{{ emwin_image_url(e, 'thumb') }}" alt="{{ e.name }}, issued {{ utc_label(e.issued_time) }}" loading="lazy">
+        </a>
+        <div class="caption">
+          <div><time datetime="{{ e.issued_time }}">{{ utc_label(e.issued_time) }}</time></div>
+        </div>
+      </article>
+    {% endfor %}
+  </div>
+  <nav class="pager">
+    {% if page > 1 %}<a rel="prev" href="{{ emwin_product_url(product, date=date, page=page - 1) }}">← newer</a>{% endif %}
+    {% if has_more %}<a rel="next" href="{{ emwin_product_url(product, date=date, page=page + 1) }}">older →</a>{% endif %}
+  </nav>
+{% endblock %}

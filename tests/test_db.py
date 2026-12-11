@@ -3,7 +3,7 @@ import multiprocessing as mp
 import pytest
 
 from sat_datasite import db
-from tests.dbseed import add_product, add_scan
+from tests.dbseed import add_emwin, add_product, add_scan
 
 FD = ("GOES-19", "Full Disk")
 M1 = ("GOES-19", "Mesoscale 1")
@@ -27,6 +27,22 @@ def test_migrate_is_idempotent(tmp_path):
     assert db.migrate(c) == len(db.MIGRATIONS)
     rows = c.execute("SELECT version FROM schema_version").fetchall()
     assert [r[0] for r in rows] == list(range(1, len(db.MIGRATIONS) + 1))
+
+
+def test_migration_2_upgrades_a_version_1_database(tmp_path):
+    c = db.connect(tmp_path / "i.db")
+    c.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+    for statement in db._split_sql(db.MIGRATIONS[0]):
+        c.execute(statement)
+    c.execute("INSERT INTO schema_version (version) VALUES (1)")
+    scan = add_scan(c, *FD, "2026-12-11T00:00:00Z")
+    add_product(c, scan, B13)
+    assert db.migrate(c) == 2
+    assert c.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 1
+    cols = {r[1] for r in c.execute("PRAGMA table_info(emwin_images)")}
+    assert {"source", "product_id", "key", "issued_time", "seq", "dir_relpath"} <= cols
+    assert not {"subject", "display_name"} & cols
+    assert [r[0] for r in c.execute("SELECT version FROM schema_version")] == [1, 2]
 
 
 def _migrate_in_child(path, barrier):
@@ -219,3 +235,65 @@ def test_overview_newest_derived_time_does_not_displace_default(l2):
     rows = {(r["satellite"], r["sector"]): r for r in db.latest_default_images(l2, ["abi-false-color"])}
     assert rows[FD]["key"] == "abi-false-color"
     assert rows[FD]["start_time"] == "2026-12-11T12:00:20Z"
+
+
+# ------------------------------------------------------------------ EMWIN queries
+
+T = "2026-11-20T21:15:29Z"
+
+
+@pytest.fixture
+def emwin(conn):
+    add_emwin(conn, "RADALLAK", T, "002141")
+    add_emwin(conn, "RADALLAK", T, "002138")
+    add_emwin(conn, "RADALLAK", "2026-11-20T21:30:29Z", "002200", status="pending")
+    add_emwin(conn, "RADALLAK", "2026-11-20T21:00:29Z", "002000", status="error")
+    add_emwin(conn, "RADALLAK", "2026-11-19T21:00:29Z", "001000")
+    add_emwin(conn, "IMGFNT00", "2026-11-20T00:15:00Z", "001000")
+    add_emwin(conn, "IMGFNT06", "2026-11-20T06:15:00Z", "001100")
+    add_emwin(conn, "pac24_latestBW", "2026-11-20T12:00:00Z", "", source="lrit",
+              mtime_ns=9_000_000_000)
+    return conn
+
+
+def test_emwin_history_orders_collision_pair_by_seq(emwin):
+    rows = db.list_emwin_images(emwin, "radallak")
+    assert [(r["issued_time"], r["seq"]) for r in rows] == [
+        (T, "002141"), (T, "002138"), ("2026-11-19T21:00:29Z", "001000"),
+    ]  # pending and error rows never appear
+    day = db.list_emwin_images(emwin, "radallak", date="2026-11-19")
+    assert [r["seq"] for r in day] == ["001000"]
+
+
+def test_emwin_neighbor_steps_through_collision_pair(emwin):
+    newer = db.emwin_neighbor(emwin, "radallak", T, "002138", "newer")
+    assert (newer["issued_time"], newer["seq"]) == (T, "002141")
+    assert db.emwin_neighbor(emwin, "radallak", T, "002141", "newer") is None  # pending skipped
+    older = db.emwin_neighbor(emwin, "radallak", T, "002138", "older")
+    assert older["seq"] == "001000"  # error row skipped
+
+
+def test_emwin_merged_product_history(emwin):
+    rows = db.list_emwin_images(emwin, "imgfnt")
+    assert [r["product_id"] for r in rows] == ["IMGFNT06", "IMGFNT00"]
+
+
+def test_emwin_index_and_lookup_visible_only(emwin):
+    index = {r["key"]: (r["issued_time"], r["seq"]) for r in db.emwin_product_index(emwin)}
+    assert index == {
+        "radallak": (T, "002141"),
+        "imgfnt": ("2026-11-20T06:15:00Z", "001100"),
+        "lrit-pac24": ("2026-11-20T12:00:00Z", ""),
+    }
+    assert db.get_emwin_image(emwin, "radallak", T, "002138")["seq"] == "002138"
+    assert db.get_emwin_image(emwin, "radallak", "2026-11-20T21:30:29Z", "002200") is None
+    assert db.newest_emwin_image(emwin, "radallak")["seq"] == "002141"
+
+
+def test_emwin_last_received_any_status_but_not_lrit(conn):
+    assert db.emwin_last_received(conn) is None
+    add_emwin(conn, "pac24_latestBW", T, "", source="lrit", mtime_ns=9_000_000_000)
+    assert db.emwin_last_received(conn) is None
+    add_emwin(conn, "RADALLAK", T, "002141", status="pending", mtime_ns=5_000_000_000)
+    add_emwin(conn, "RADALLAK", T, "002138", mtime_ns=4_000_000_000)
+    assert db.emwin_last_received(conn) == 5_000_000_000

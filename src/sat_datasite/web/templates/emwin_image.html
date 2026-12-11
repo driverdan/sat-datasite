@@ -1,0 +1,23 @@
+{% extends "base.html" %}
+{% block title %}{{ e.name }} · EMWIN {{ e.issued_time }}{% endblock %}
+{% block content %}
+  <nav class="crumbs">
+    <a href="/emwin/">EMWIN</a> › {{ e.subject }}
+    › <a href="{{ emwin_product_url(e) }}">{{ e.name }} history</a>
+  </nav>
+  <h1>{{ e.name }}</h1>
+  <p class="muted">Issued <time datetime="{{ e.issued_time }}">{{ utc_label(e.issued_time) }}</time>{% if e.seq %} · sequence {{ e.seq }}{% endif %}</p>
+  <figure class="viewer natural">
+    <a href="{{ emwin_image_url(e, 'original') }}" title="Open full resolution">
+      <img src="{{ emwin_image_url(e, 'display') }}" alt="{{ e.name }}">
+    </a>
+    <figcaption>
+      {{ e.width }}×{{ e.height }}
+      · <a href="{{ emwin_image_url(e, 'original') }}" class="full-res">full resolution ({{ original_ext }})</a>
+    </figcaption>
+    <div class="pager">
+      {% if older %}<a rel="prev" class="older" href="{{ emwin_image_page_url(older) }}">← older ({{ utc_label(older.issued_time) }})</a>{% else %}<span class="muted">no older {{ e.name }} image</span>{% endif %}
+      {% if newer %}<a rel="next" class="newer" href="{{ emwin_image_page_url(newer) }}">newer ({{ utc_label(newer.issued_time) }}) →</a>{% else %}<span class="muted">no newer {{ e.name }} image</span>{% endif %}
+    </div>
+  </figure>
+{% endblock %}

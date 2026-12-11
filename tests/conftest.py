@@ -40,6 +40,40 @@ def write_truncated_png(path: Path, mtime: float = OLD_MTIME) -> Path:
     return path
 
 
+def write_image(path: Path, fmt: str, mode: str, color, size=(64, 64), mtime: float = OLD_MTIME,
+                **save) -> Path:
+    """Write a small image in ``fmt`` (GIF, JPEG, PNG) and set its mtime."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    im = Image.new(mode, size, color)
+    if mode == "P":
+        im.putpalette([0, 0, 0, 200, 30, 30, 30, 160, 60, 40, 80, 220] + [0] * (256 - 4) * 3)
+        im.paste(1, (8, 8, 40, 40))  # second color, so the image is not uniform
+    im.save(path, format=fmt, **save)
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def truncate_half(path: Path, mtime: float = OLD_MTIME) -> Path:
+    data = path.read_bytes()
+    path.write_bytes(data[: len(data) // 2])
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+# EMWIN fixture files (design D8 of add-emwin-images), relative to the data root.
+EMWIN_NWS = "EMWIN/NWS"
+RADALLAK_A = "Z_QABA00KWBC200915_C_KWIN_20261120211529_002138-3-RADALLAK.GIF"
+RADALLAK_B = "Z_QABA00KWBC200915_C_KWIN_20261120211529_002141-3-RADALLAK.GIF"
+RADALLHI = "Z_QAFA00KWBC200915_C_KWIN_20261120211530_002150-3-RADALLHI.GIF"
+RADREFUS_TRUNC = "Z_QATA00KWBC200930_C_KWIN_20261120213031_002200-3-RADREFUS.GIF"
+IMGFNT00 = "Z_QPTA98KWNH200000_C_KWIN_20261120001500_001000-4-IMGFNT00.GIF"
+IMGFNT06 = "Z_QPTC98KWNH200600_C_KWIN_20261120061500_001100-4-IMGFNT06.GIF"
+UNKNOWN_PNG = "Z_QXXX00KWBC201200_C_KWIN_20261120120000_001200-4-ABCDEFUS.PNG"
+RADALLAK_LINK = "Z_QABA00KWBC201000_C_KWIN_20261120220000_002300-3-RADALLAK.GIF"
+G10FDIUS_JPG = "Z_EIPZ00KWBC201200_C_KWIN_20261120120030_001250-4-G10FDIUS.JPG"
+LRIT_PAC24 = "20261120120000-pac24_latestBW.lrit.gif"
+
+
 @dataclass
 class DataTree:
     root: Path
@@ -55,6 +89,10 @@ class DataTree:
 
     def l2_scan(self, sat: str, sector: str, stamp: str) -> Path:
         return self.l2 / sat / sector / stamp
+
+    @property
+    def emwin(self) -> Path:
+        return self.root / "EMWIN"
 
 
 def build_tree(base: Path) -> DataTree:
@@ -76,6 +114,18 @@ def build_tree(base: Path) -> DataTree:
       2026-12-11_10-40-20: ACHA and unknown XYZ (an L2-only start time)
 
     Totals: 13 product files; 12 become ready, 1 (the truncated band 13) errors.
+
+    EMWIN/NWS: RADALLAK collision pair (same KWIN time, seq 002138 and 002141), RADALLHI
+               (palette with transparency), RADREFUS truncated, IMGFNT00 and IMGFNT06 (one
+               product, ``imgfnt``), unknown ABCDEFUS (RGBA PNG), a RADALLAK symlink that
+               escapes the data root, and notes.bin (ignored)
+    EMWIN/GOES: G10FDIUS (RGB JPG)
+    EMWIN/Text: one bulletin (ignored)
+    IMAGES/20261120120000-pac24_latestBW.lrit.gif (LRIT chart; abc.lrit.gif stays ignored)
+
+    EMWIN totals: 10 indexed images (9 emwin, 1 lrit); 9 become ready, 1 (RADREFUS) errors.
+    Visible: 6 products in 5 subjects (Radar: radallak, radallhi; Satellite: g10fdius;
+    Surface analysis: imgfnt; Marine: lrit-pac24; Other: abcdefus).
     """
     root = base / "data"
     images = root / "IMAGES"
@@ -124,6 +174,23 @@ def build_tree(base: Path) -> DataTree:
     s = t.l2_scan(*fd, "2026-12-11_10-40-20")
     write_png(s / "G19_ACHA_20261211T104020Z.png")
     write_png(s / "G19_XYZ_20261211T104020Z.png")
+
+    nws = root / EMWIN_NWS
+    write_image(nws / RADALLAK_A, "GIF", "P", 0)
+    write_image(nws / RADALLAK_B, "GIF", "P", 2)
+    write_image(nws / RADALLHI, "GIF", "P", 0, transparency=0)
+    truncate_half(write_image(nws / RADREFUS_TRUNC, "GIF", "P", 3))
+    write_image(nws / IMGFNT00, "GIF", "P", 0)
+    write_image(nws / IMGFNT06, "GIF", "P", 3)
+    write_image(nws / UNKNOWN_PNG, "PNG", "RGBA", (10, 120, 200, 0))
+    secret_gif = write_image(outside / "secret.gif", "GIF", "P", 1)
+    (nws / RADALLAK_LINK).symlink_to(secret_gif)
+    (nws / "notes.bin").write_bytes(b"not an image")
+    write_image(t.emwin / "GOES" / G10FDIUS_JPG, "JPEG", "RGB", (40, 80, 160))
+    text = t.emwin / "Text"
+    text.mkdir(parents=True)
+    (text / "A_FPUS53KIND111114_C_KWIN_20261211111453_428726-3-ZFPINDIN.TXT").write_text("ZFP")
+    write_image(images / LRIT_PAC24, "GIF", "P", 0)
     return t
 
 

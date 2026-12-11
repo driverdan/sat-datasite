@@ -13,7 +13,14 @@ from sat_datasite.ingest import InlineExecutor, Ingestor
 from sat_datasite.status import ReceiverStatus
 from sat_datasite.web import urls
 from sat_datasite.web.app import create_app
-from tests.conftest import NOW, OLD_MTIME, make_settings, write_png
+from tests.conftest import (
+    NOW,
+    OLD_MTIME,
+    RADALLAK_A,
+    RADALLAK_B,
+    make_settings,
+    write_png,
+)
 
 
 class FakeStatus:
@@ -126,6 +133,80 @@ def test_symlink_escaping_data_root_404(client):
         f"/img/goes-19/full-disk/band-14/20261211T103020Z/original.{row['src_mtime_ns']}.png"
     )
     assert r.status_code == 404
+
+
+def _emwin_row(client, key, issued, seq):
+    conn = db.connect(client.app.state.settings.db_path)
+    row = db.get_emwin_image(conn, key, issued, seq)
+    assert row is not None
+    return row
+
+
+def test_emwin_gif_original_byte_identical(client, tree):
+    row = _emwin_row(client, "radallak", "2026-11-20T21:15:29Z", "002141")
+    url = urls.emwin_image_url(row, "original")
+    assert url.startswith("/img/emwin/radallak/20261120T211529Z-002141/original.")
+    assert url.endswith(".gif")
+    r = client.get(url)
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "image/gif"
+    assert r.content == (tree.emwin / "NWS" / RADALLAK_B).read_bytes()
+
+
+def test_emwin_jpg_original_media_type(client):
+    row = _emwin_row(client, "g10fdius", "2026-11-20T12:00:30Z", "001250")
+    r = client.get(urls.emwin_image_url(row, "original"))
+    assert r.status_code == 200
+    assert r.headers["content-type"] == "image/jpeg"
+
+
+def test_emwin_derivatives_immutable_and_versioned(client):
+    row = _emwin_row(client, "radallhi", "2026-11-20T21:15:30Z", "002150")
+    for variant in ("thumb", "display"):
+        url = urls.emwin_image_url(row, variant)
+        r = client.get(url)
+        assert r.status_code == 200
+        assert r.headers["content-type"] == "image/webp"
+        assert "immutable" in r.headers["cache-control"]
+        stale = re.sub(r"\.\d+\.webp$", ".123.webp", url)
+        r = client.get(stale, follow_redirects=False)
+        assert r.status_code == 302
+        assert r.headers["location"] == url
+
+
+def test_emwin_collision_pair_served_separately(client, tree):
+    a = _emwin_row(client, "radallak", "2026-11-20T21:15:29Z", "002138")
+    b = _emwin_row(client, "radallak", "2026-11-20T21:15:29Z", "002141")
+    ra = client.get(urls.emwin_image_url(a, "original"))
+    rb = client.get(urls.emwin_image_url(b, "original"))
+    assert ra.content == (tree.emwin / "NWS" / RADALLAK_A).read_bytes()
+    assert rb.content == (tree.emwin / "NWS" / RADALLAK_B).read_bytes()
+    assert ra.content != rb.content
+
+
+def test_emwin_bad_requests_404(client):
+    row = _emwin_row(client, "radallak", "2026-11-20T21:15:29Z", "002141")
+    v = row["src_mtime_ns"]
+    base = "/img/emwin/radallak/20261120T211529Z-002141"
+    for path in (
+        f"{base}/original.{v}.png",  # wrong extension for a GIF source
+        f"{base}/original.{v}.jpeg",
+        f"{base}/huge.{v}.webp",
+        f"/img/emwin/radallak/20261120T211529Z/thumb.{v}.webp",  # sequence missing
+        f"/img/emwin/radallak/20261120T211529Z-00214/thumb.{v}.webp",
+        f"/img/emwin/radallak/2026-11-20T21:15:29Z-002141/thumb.{v}.webp",
+        f"/img/emwin/radallak/20261120T211529Z-999999/thumb.{v}.webp",
+        f"/img/emwin/nosuch/20261120T211529Z-002141/thumb.{v}.webp",
+        f"/img/emwin/radrefus/20261120T213031Z-002200/thumb.{v}.webp",  # truncated: error
+        f"{base}/..%2F..%2Fetc%2Fpasswd",
+    ):
+        assert client.get(path, follow_redirects=False).status_code == 404, path
+
+
+def test_emwin_symlink_escaping_data_root_404(client):
+    row = _emwin_row(client, "radallak", "2026-11-20T22:00:00Z", "002300")
+    # Indexed and ready, but its file lives outside the data root.
+    assert client.get(urls.emwin_image_url(row, "original")).status_code == 404
 
 
 def test_derived_original_is_grayscale_source(client, tree):
@@ -401,3 +482,146 @@ def test_urls_stable_after_rebuild(client, settings):
     for item in after[1]["items"]:
         assert client.get(item["page_url"]).status_code == 200
         assert client.get(item["urls"]["thumb"]).status_code == 200
+
+
+# ------------------------------------------------------------------ EMWIN pages and API
+
+
+def test_emwin_catalog_grouped_by_subject(client):
+    r = client.get("/emwin/")
+    assert r.status_code == 200
+    subjects = re.findall(r'data-subject="([^"]+)"', r.text)
+    assert subjects == ["Radar", "Satellite", "Surface analysis", "Marine", "Other"]
+    products = re.findall(r'data-product="([^"]+)"', r.text)
+    assert sorted(products) == sorted(
+        ["radallak", "radallhi", "g10fdius", "imgfnt", "lrit-pac24", "abcdefus"]
+    )
+    assert "radrefus" not in r.text  # truncated: error row, never shown
+    for src in img_srcs(r.text):
+        assert client.get(src).status_code == 200
+
+
+def test_emwin_catalog_empty(tmp_path, tree):
+    settings = make_settings(tmp_path, tree.root)
+    with TestClient(create_app(settings, status_client=FakeStatus())) as c:
+        r = c.get("/emwin/")
+        assert r.status_code == 200
+        assert "No EMWIN images have been ingested yet" in r.text
+    c = TestClient(create_app(make_settings(tmp_path / "x", tree.root), status_client=FakeStatus()))
+    assert c.get("/emwin/").status_code == 200  # no database at all
+
+
+def test_emwin_display_name_looked_up_at_render(client, monkeypatch):
+    from sat_datasite import naming
+
+    monkeypatch.setitem(naming.EMWIN_PRODUCTS, "RADALLAK", ("radallak", "Radar", "Renamed radar"))
+    assert "Renamed radar" in client.get("/emwin/").text
+    assert "Renamed radar" in client.get("/emwin/radallak/").text
+
+
+def test_emwin_history_and_date_filter(client):
+    r = client.get("/emwin/radallak/")
+    assert r.status_code == 200
+    assert len(img_srcs(r.text)) == 3  # the collision pair and the symlinked file
+    assert len(img_srcs(client.get("/emwin/radallak/?date=2026-11-20").text)) == 3
+    r = client.get("/emwin/radallak/?date=2026-11-21")
+    assert img_srcs(r.text) == [] and "No images match" in r.text
+    assert client.get("/emwin/radallak/?date=nope").status_code == 422
+    assert client.get("/emwin/nosuch/").status_code == 404
+    assert client.get("/emwin/radrefus/").status_code == 404
+
+
+def test_emwin_imgfnt_hours_are_one_product(client):
+    r = client.get("/emwin/imgfnt/")
+    assert len(img_srcs(r.text)) == 2
+
+
+def test_emwin_image_page_steps_through_collision_pair(client):
+    r = client.get("/emwin/radallak/20261120T211529Z-002138/")
+    assert r.status_code == 200
+    assert "Issued" in r.text
+    assert "full resolution (GIF)" in r.text
+    newer = re.search(r'class="newer" href="([^"]+)"', r.text).group(1)
+    assert newer == "/emwin/radallak/20261120T211529Z-002141/"
+    assert 'class="older"' not in r.text
+    r = client.get(newer)
+    older = re.search(r'class="older" href="([^"]+)"', r.text).group(1)
+    assert older == "/emwin/radallak/20261120T211529Z-002138/"
+    newer = re.search(r'class="newer" href="([^"]+)"', r.text).group(1)
+    assert newer == "/emwin/radallak/20261120T220000Z-002300/"
+
+
+def test_emwin_lrit_image_page(client):
+    r = client.get("/emwin/lrit-pac24/20261120T120000Z/")
+    assert r.status_code == 200
+    assert "sequence" not in r.text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/emwin/radallak/20261120T211529Z/",  # sequence missing
+        "/emwin/radallak/20261120T211529Z-999999/",
+        "/emwin/radallhi/20261120T211529Z-002138/",  # right id, wrong product
+        "/emwin/radrefus/20261120T213031Z-002200/",
+        "/emwin/radallak/garbage/",
+    ],
+)
+def test_emwin_image_page_404(client, path):
+    assert client.get(path).status_code == 404
+
+
+def test_emwin_routes_win_over_sector_routes(client):
+    # As /{sat}/{sector}/ these would 404 ("emwin" is not a satellite).
+    assert "EMWIN" in client.get("/emwin/").text
+    r = client.get("/emwin/radallak/")
+    assert r.status_code == 200 and 'name="date"' in r.text
+    assert client.get("/api/emwin/products").status_code == 200
+
+
+def test_every_page_has_site_nav(client):
+    pages = [
+        "/",
+        "/goes-19/full-disk/",
+        "/goes-19/full-disk/band-13/",
+        "/emwin/",
+        "/emwin/radallak/",
+        "/emwin/radallak/20261120T211529Z-002138/",
+    ]
+    for path in pages:
+        html = client.get(path).text
+        assert '<a href="/">GOES imagery</a>' in html, path
+        assert '<a href="/emwin/">EMWIN</a>' in html, path
+
+
+def test_emwin_api_shapes(client, monkeypatch):
+    data = client.get("/api/emwin/products").json()
+    by_key = {p["key"]: p for p in data["products"]}
+    assert set(by_key) == {"radallak", "radallhi", "g10fdius", "imgfnt", "lrit-pac24", "abcdefus"}
+    p = by_key["radallak"]
+    assert p["subject"] == "Radar"
+    assert p["name"]
+    assert p["history_url"] == "/emwin/radallak/"
+    newest = p["newest"]
+    assert newest["id"] == "20261120T220000Z-002300"
+    assert newest["issued_time"] == "2026-11-20T22:00:00Z"
+    assert newest["page_url"] == "/emwin/radallak/20261120T220000Z-002300/"
+    assert set(newest["urls"]) == {"thumb", "display", "original"}
+    assert by_key["g10fdius"]["newest"]["urls"]["original"].endswith(".jpg")
+    assert by_key["abcdefus"]["subject"] == "Other"
+
+    r = client.get("/api/emwin/products/radallak").json()
+    assert r["product"] == {"key": "radallak", "name": p["name"], "subject": "Radar"}
+    assert r["page"] == 1 and r["has_more"] is False
+    assert [i["id"] for i in r["items"]] == [
+        "20261120T220000Z-002300",
+        "20261120T211529Z-002141",
+        "20261120T211529Z-002138",
+    ]
+    monkeypatch.setattr("sat_datasite.web.app.PAGE_SIZE", 2)
+    r = client.get("/api/emwin/products/radallak").json()
+    assert len(r["items"]) == 2 and r["has_more"] is True
+    r = client.get("/api/emwin/products/radallak?page=2").json()
+    assert [i["id"] for i in r["items"]] == ["20261120T211529Z-002138"]
+    assert r["has_more"] is False
+    assert client.get("/api/emwin/products/nosuch").status_code == 404

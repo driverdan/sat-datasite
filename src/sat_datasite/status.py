@@ -119,6 +119,14 @@ class Feed:
     threshold_minutes: float
 
 
+@dataclass(frozen=True)
+class EmwinFeed:
+    last_received: float  # unix seconds
+    age_seconds: float
+    stale: bool
+    threshold_minutes: float
+
+
 class FreshnessCache:
     """Per satellite/sector time since the last file was received, cached for 30 s."""
 
@@ -127,9 +135,27 @@ class FreshnessCache:
         self.cache_seconds = cache_seconds
         self._rows: list[tuple[str, str, str, str, int]] | None = None
         self._at = float("-inf")
+        self._emwin_mtime_ns: int | None = None
+        self._emwin_at = float("-inf")
 
     def invalidate(self) -> None:
         self._rows = None
+        self._emwin_at = float("-inf")
+
+    def emwin(self, conn: sqlite3.Connection | None, now: float | None = None) -> EmwinFeed | None:
+        """Time since the last EMWIN file arrived (any status; LRIT excluded), or None."""
+        now = time.time() if now is None else now
+        if conn is None:
+            return None
+        if time.monotonic() - self._emwin_at >= self.cache_seconds:
+            self._emwin_mtime_ns = db.emwin_last_received(conn)
+            self._emwin_at = time.monotonic()
+        if not self._emwin_mtime_ns:
+            return None
+        threshold = self.settings.stale_minutes_emwin
+        last = self._emwin_mtime_ns / 1e9
+        age = now - last
+        return EmwinFeed(last, age, age > threshold * 60, threshold)
 
     def feeds(self, conn: sqlite3.Connection | None, now: float | None = None) -> list[Feed]:
         now = time.time() if now is None else now

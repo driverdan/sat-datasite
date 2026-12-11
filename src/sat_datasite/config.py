@@ -38,6 +38,7 @@ class Settings(BaseSettings):
     stale_minutes_full_disk: float = 90
     stale_minutes_mesoscale: float = 45
     stale_minutes_goes18_full_disk: float = 240
+    stale_minutes_emwin: float = 45
 
     @field_validator("ingest_workers", "thumb_size", "display_size", "health_stale_passes")
     @classmethod

@@ -1,0 +1,26 @@
+{% extends "base.html" %}
+{% block title %}EMWIN{% endblock %}
+{% block content %}
+  <h1>EMWIN</h1>
+  <p class="muted">Weather charts, radar and satellite composites from the GOES EMWIN broadcast, plus LRIT charts. Each card shows the newest image of its product.</p>
+  {% if not groups %}<p class="empty">No EMWIN images have been ingested yet.</p>{% endif %}
+  {% for subject, entries in groups %}
+    <section class="kind-group" data-subject="{{ subject }}">
+      <h2>{{ subject }}</h2>
+      <div class="grid small">
+        {% for e in entries %}
+          <article class="card" data-product="{{ e.key }}">
+            <a href="{{ emwin_image_page_url(e) }}">
+              <img src="{{ emwin_image_url(e, 'thumb') }}" alt="{{ e.name }}" loading="lazy">
+            </a>
+            <div class="caption">
+              <div><strong>{{ e.name }}</strong></div>
+              <div class="muted">Issued <time datetime="{{ e.issued_time }}">{{ utc_label(e.issued_time) }}</time></div>
+              <div><a class="history" href="{{ emwin_product_url(e) }}">history</a></div>
+            </div>
+          </article>
+        {% endfor %}
+      </div>
+    </section>
+  {% endfor %}
+{% endblock %}

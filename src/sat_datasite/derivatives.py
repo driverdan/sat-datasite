@@ -22,6 +22,7 @@ class Job:
     thumb_size: int
     display_size: int
     lut: str | None = None  # absolute path of a LUT strip; colorize derived products with it
+    table: str = "products"  # index table the row lives in: products | emwin_images
 
 
 @dataclass(frozen=True)
@@ -85,10 +86,13 @@ def _resized(
     return out
 
 
-def _write_atomic(im: Image.Image, path: Path) -> None:
+def _write_atomic(im: Image.Image, path: Path, lossless: bool = False) -> None:
     tmp = path.with_name(path.name + ".tmp")
     try:
-        im.save(tmp, format="WEBP", quality=WEBP_QUALITY, method=4)
+        if lossless:
+            im.save(tmp, format="WEBP", lossless=True, quality=WEBP_QUALITY, method=4)
+        else:
+            im.save(tmp, format="WEBP", quality=WEBP_QUALITY, method=4)
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -103,6 +107,9 @@ def make_derivatives(job: Job) -> JobResult:
     with Image.open(job.src_path) as src:
         src.load()  # full decode; truncated files raise here
         width, height = src.size
+        # Palette sources (EMWIN radar mosaics, line charts) are flat-color line art: lossy
+        # WebP visibly softens their text and lines, and lossless is small for them.
+        lossless_display = src.mode == "P"
         # Colorized data fields use an area average: Lanczos rings at no-data edges and
         # would brighten the colors there, misrepresenting the values.
         resample = Image.Resampling.LANCZOS
@@ -118,6 +125,8 @@ def make_derivatives(job: Job) -> JobResult:
     paths: dict[str, str] = {}
     for variant, size in (("display", job.display_size), ("thumb", job.thumb_size)):
         path = out_dir / derivative_name(job.key, variant, job.src_mtime_ns)
-        _write_atomic(_resized(im, size, resample), path)
+        _write_atomic(
+            _resized(im, size, resample), path, lossless=lossless_display and variant == "display"
+        )
         paths[variant] = str(path)
     return JobResult(job.product_id, job.src_mtime_ns, width, height, paths)

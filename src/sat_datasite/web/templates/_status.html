@@ -23,4 +23,11 @@
       {% if f.stale %}<span class="badge">stale</span>{% endif %}
     </li>
   {% endfor %}
+  {% if emwin_feed %}
+    <li class="{{ 'stale' if emwin_feed.stale else 'fresh' }}" data-feed="emwin">
+      <a href="/emwin/">EMWIN</a>
+      <span class="muted">last file {{ humanize_age(emwin_feed.age_seconds) }}</span>
+      {% if emwin_feed.stale %}<span class="badge">stale</span>{% endif %}
+    </li>
+  {% endif %}
 </ul>

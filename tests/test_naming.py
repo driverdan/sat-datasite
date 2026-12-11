@@ -1,10 +1,19 @@
 from datetime import datetime, timezone
 
+import pytest
+
 from sat_datasite.naming import (
     DERIVED_PRODUCTS,
+    EMWIN_PRODUCTS,
+    EMWIN_SUBJECTS,
+    emwin_image_id,
+    emwin_product,
     lut_path,
+    parse_emwin_file,
+    parse_emwin_image_id,
     parse_image_file,
     parse_l2_file,
+    parse_lrit_file,
     parse_scan_dir,
     slugify,
     ts_from_slug,
@@ -120,3 +129,106 @@ def test_derived_keys_never_collide_with_imagery_keys():
     imagery |= {parse_image_file(f"G19_{b}_20261211T140020Z.png").key for b in range(1, 17)}
     derived = {parse_l2_file(f"G19_{c}_20261211T140020Z.png").key for c in DERIVED_PRODUCTS}
     assert not imagery & derived
+
+
+# ---------------------------------------------------------------- EMWIN and LRIT
+
+REAL_LRIT_NAMES = {
+    "USA_latest", "CAR_latest", "EPAC_latest", "GULF_latest", "WATL_latest",
+    "atl48_latestBW", "atl72_latestBW", "atl48per_latest", "atl72per_latestBW",
+    "atlsea_latestBW", "atlsfc24_latestBW", "atlsfc48_latestBW", "atlsfc72_latestBW",
+    "pac24_latestBW", "pac48_latestBW", "pac48per_latestBW",
+    "pacsfc24_latestBW", "pacsfc48_latestBW", "pacsfc72_latestBW",
+}  # fmt: skip
+
+
+def test_emwin_time_comes_from_kwin_not_wmo_header():
+    n = parse_emwin_file("Z_EIPQ00KWBC010700_C_KWIN_20261201190033_751553-4-GMS008JA.GIF")
+    assert n.source == "emwin"
+    assert n.product_id == "GMS008JA"
+    assert n.issued_iso == "2026-12-01T19:00:33Z"  # not 07:00 from DDHHMM
+    assert (n.seq, n.ext) == ("751553", "gif")
+
+
+def test_emwin_collision_pair_has_distinct_seqs():
+    a = parse_emwin_file("Z_QABA00KWBC200915_C_KWIN_20261120211529_002138-3-RADALLAK.GIF")
+    b = parse_emwin_file("Z_QABA00KWBC200915_C_KWIN_20261120211529_002141-3-RADALLAK.GIF")
+    assert a.issued_iso == b.issued_iso == "2026-11-20T21:15:29Z"
+    assert (a.seq, b.seq) == ("002138", "002141")
+
+
+def test_lrit_chart_parsed():
+    n = parse_lrit_file("20261114230000-pac24_latestBW.lrit.gif")
+    assert (n.source, n.product_id, n.issued_iso, n.seq, n.ext) == (
+        "lrit", "pac24_latestBW", "2026-11-14T23:00:00Z", "", "gif"
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "A_FPUS53KIND111114_C_KWIN_20261211111453_428726-3-ZFPINDIN.TXT",
+        "A_SPUS80KWBC110814_C_KWIN_20261211081401_419646-2-MISS80US.txt",
+        "Z_QABA00KWBC200915_C_KWIN_20261120211529_002141-3-RADALLAK.gif",  # lowercase ext
+        "Z_QABA00KWBC200915_C_KWIN_20261320211529_002141-3-RADALLAK.GIF",  # month 13
+        "notes.bin",
+    ],
+)
+def test_non_emwin_files_rejected(name):
+    assert parse_emwin_file(name) is None
+
+
+@pytest.mark.parametrize(
+    "name", ["abc.lrit.gif", "20261120120000-_x.lrit.gif", "20261120120000-a-b.lrit.gif",
+             "20261120120000-pac24.gif"],
+)
+def test_non_lrit_files_rejected(name):
+    assert parse_lrit_file(name) is None
+
+
+def test_image_ids_round_trip():
+    assert emwin_image_id("2026-11-20T21:15:29Z", "002141") == "20261120T211529Z-002141"
+    assert emwin_image_id("2026-11-14T23:00:00Z", "") == "20261114T230000Z"
+    assert parse_emwin_image_id("20261120T211529Z-002141") == ("2026-11-20T21:15:29Z", "002141")
+    assert parse_emwin_image_id("20261114T230000Z") == ("2026-11-14T23:00:00Z", "")
+
+
+@pytest.mark.parametrize(
+    "image_id", ["20261340T000000Z", "x-123", "20261120T211529Z-12", "not-a-time", ""]
+)
+def test_bad_image_ids_rejected(image_id):
+    assert parse_emwin_image_id(image_id) is None
+
+
+def test_catalog_covers_all_real_products():
+    emwin_ids = [k for k in EMWIN_PRODUCTS if k not in REAL_LRIT_NAMES]
+    assert len(emwin_ids) == 40
+    assert REAL_LRIT_NAMES <= set(EMWIN_PRODUCTS)
+
+
+def test_catalog_subjects_and_key_shapes():
+    for raw, (key, subject, name) in EMWIN_PRODUCTS.items():
+        assert subject in EMWIN_SUBJECTS and subject != "Other", raw
+        assert name, raw
+        if raw in REAL_LRIT_NAMES:
+            assert key.startswith("lrit-"), raw
+        else:
+            assert "-" not in key, raw
+
+
+def test_catalog_keys_unique_except_imgfnt_group():
+    by_key: dict[str, set[str]] = {}
+    for raw, (key, _s, _n) in EMWIN_PRODUCTS.items():
+        by_key.setdefault(key, set()).add(raw)
+    shared = {k: v for k, v in by_key.items() if len(v) > 1}
+    assert shared == {"imgfnt": {"IMGFNT00", "IMGFNT06", "IMGFNT12", "IMGFNT18"}}
+    lrit_keys = [EMWIN_PRODUCTS[n][0] for n in REAL_LRIT_NAMES]
+    assert len(lrit_keys) == len(set(lrit_keys))
+
+
+def test_unknown_products_fall_back_to_other():
+    assert emwin_product("ABCDEFUS") == ("abcdefus", "Other", "ABCDEFUS")
+    a, b = emwin_product("foo_latest"), emwin_product("foo_latestBW")
+    assert a[0] != b[0]
+    assert a[0].startswith("lrit-") and b[0].startswith("lrit-")
+    assert a[1] == b[1] == "Other"

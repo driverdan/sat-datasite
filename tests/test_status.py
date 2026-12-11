@@ -190,3 +190,88 @@ def test_status_api_hides_upstream(app_client, respx_mock):
     assert {(f["satellite"], f["sector"]) for f in body["feeds"]} >= {("GOES-19", "Full Disk")}
     assert all("stale" in f and "last_received" in f for f in body["feeds"])
     assert "satdump.internal" not in r.text and "8080" not in r.text
+
+
+# ------------------------------------------------------------------ EMWIN freshness
+
+
+def _emwin_db(tmp_path):
+    from tests.conftest import make_settings as _ms
+
+    settings = _ms(tmp_path, tmp_path / "data")
+    conn = db.connect(settings.db_path)
+    db.migrate(conn)
+    return settings, conn
+
+
+def test_emwin_freshness_counts_pending_files(tmp_path):
+    from tests.dbseed import add_emwin
+
+    settings, conn = _emwin_db(tmp_path)
+    add_emwin(conn, "RADALLAK", "2026-11-20T21:15:29Z", status="pending", mtime_ns=1_000 * 10**9)
+    conn.commit()
+    feed = FreshnessCache(settings).emwin(conn, now=1_000 + 60)
+    assert feed is not None
+    assert feed.last_received == 1_000
+    assert feed.age_seconds == pytest.approx(60)
+    assert not feed.stale
+    assert feed.threshold_minutes == 45
+
+
+def test_emwin_freshness_none_without_emwin_rows(tmp_path):
+    from tests.dbseed import add_emwin
+
+    settings, conn = _emwin_db(tmp_path)
+    cache = FreshnessCache(settings)
+    assert cache.emwin(conn, now=1e9) is None
+    assert cache.emwin(None, now=1e9) is None
+    add_emwin(conn, "pac24_latestBW", "2026-11-20T12:00:00Z", "", source="lrit")
+    conn.commit()
+    assert FreshnessCache(settings).emwin(conn, now=1e9) is None  # LRIT doesn't count
+
+
+def test_emwin_stale_while_goes_fresh(tmp_path, tree):
+    """45-minute EMWIN threshold, independent of the imagery feeds."""
+    from tests.conftest import OLD_MTIME
+
+    settings = make_settings(tmp_path, tree.root)
+    ingest(settings)
+    now = OLD_MTIME + 46 * 60
+    conn = db.connect(settings.db_path)
+    cache = FreshnessCache(settings)
+    feeds = {(f.satellite, f.sector): f for f in cache.feeds(conn, now=now)}
+    assert not feeds[("GOES-19", "Full Disk")].stale  # 46 < 90
+    feed = cache.emwin(conn, now=now)
+    assert feed.stale  # 46 > 45
+    assert not cache.emwin(conn, now=OLD_MTIME + 44 * 60).stale
+
+
+@respx.mock
+def test_status_api_and_panel_include_emwin(app_client, respx_mock):
+    respx_mock.get(URL).mock(return_value=httpx.Response(200, json=LOCKED))
+    body = app_client.get("/api/status").json()
+    assert set(body["emwin"]) == {"last_received", "age_seconds", "stale", "stale_after_minutes"}
+    assert body["emwin"]["stale_after_minutes"] == 45
+    assert all(
+        set(f) == {"satellite", "sector", "last_received", "age_seconds", "stale", "stale_after_minutes"}
+        for f in body["feeds"]
+    )
+    panel = app_client.get("/partials/status").text
+    assert 'data-feed="emwin"' in panel and '<a href="/emwin/">EMWIN</a>' in panel
+
+
+@respx.mock
+def test_status_api_emwin_null_without_emwin(tmp_path, respx_mock):
+    respx_mock.get(URL).mock(return_value=httpx.Response(200, json=LOCKED))
+    from tests.conftest import build_tree
+
+    root = build_tree(tmp_path / "t")
+    import shutil
+
+    shutil.rmtree(root.root / "EMWIN")
+    settings = make_settings(tmp_path, root.root, satdump_status_url=URL)
+    ingest(settings)
+    with TestClient(create_app(settings)) as c:
+        body = c.get("/api/status").json()
+        assert body["emwin"] is None  # only the LRIT chart is indexed
+        assert 'data-feed="emwin"' not in c.get("/partials/status").text

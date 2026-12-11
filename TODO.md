@@ -12,12 +12,15 @@ These are already in the SatDump output. Each is a candidate for its own change.
   - Check first whether SatDump caps or rotates DCS output. `DCS/` held exactly 1,000 files covering about 17 days, which limits how much history is available.
 - [x] **L2 products:** ACHA, ACHT, DSI, TPW, LST, SST (GOES-19 Full Disk, about 4.6 GB). Done in the OpenSpec change `add-l2-products`: indexed under their sector as kind `derived`, colorized with SatDump's LUTs, and browsable product-first.
   - Still open: the color scale has no units, because SatDump's output carries no calibration. Labels need NOAA's HRIT L2 quantization tables.
-- [ ] **EMWIN images:** about 30k GIF/JPG files (NWS radar; GOES, Himawari and Meteosat imagery). Low–medium effort.
+- [x] **EMWIN images:** about 30k GIF/JPG/PNG files (NWS radar and charts; GOES, Himawari and Meteosat imagery). Done in the OpenSpec change `add-emwin-images`, with the LRIT charts in `IMAGES/*.lrit.gif` included: an `/emwin/` section grouped by subject, with per-product history and image pages.
+  - [ ] Cross-source dedupe: `CSA001US` (EMWIN) and `CAR_latest` (LRIT) are the same Caribbean surface analysis, shown as two products.
+  - [ ] Radar: a switcher between the 15 regional radar products, and animation/loops of recent frames.
 - [ ] **Admin messages:** NOAA channel notices. Seen during the data survey but not yet considered as a feature.
 
 ## Operations
 
 - [ ] **Retention policy:** nothing deletes old SatDump output. At about 5.5 GB/day with 1.3 TB free (as of 2026-12-11), the disk fills in roughly 7–8 months.
+  - EMWIN and LRIT add about 160 MB/day of source (4.4 GB as of 2026-12-11). Their derivatives are about 65% of source size, far more than imagery's ~4%, because palette displays are lossless WebP (Himawari's palette photos are the costliest). Estimated ~2.3 GB of EMWIN derivatives for the current archive.
   - Decide what to keep and for how long, and whether this app or a separate job does the deleting.
   - The app already removes derivatives when their source disappears. Bulk deletions go through the delete guard (`SATDS_DELETE_GUARD_FRACTION`).
 

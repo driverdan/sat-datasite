@@ -42,6 +42,11 @@ ROUTE_EXAMPLES = {
     "GET /{sat}/{sector}/": "/goes-19/full-disk/",
     "GET /{sat}/{sector}/{key}/": "/goes-19/full-disk/tpw/?date=2026-12-11&page=1",
     "GET /{sat}/{sector}/{key}/{ts}/": "/goes-19/full-disk/band-13/20261211T100020Z/",
+    "GET /emwin/": "/emwin/",
+    "GET /emwin/{key}/": "/emwin/radallak/?date=2026-11-20&page=1",
+    "GET /emwin/{key}/{id}/": "/emwin/radallak/20261120T211529Z-002141/",
+    "GET /api/emwin/products": "/api/emwin/products",
+    "GET /api/emwin/products/{key}": "/api/emwin/products/imgfnt?date=2026-11-20",
     "GET /api/latest": "/api/latest",
     "GET /api/{sat}/{sector}/products": "/api/goes-19/full-disk/products",
     "GET /api/{sat}/{sector}/products/{key}": "/api/goes-19/full-disk/products/tpw?date=2026-12-11",
@@ -73,10 +78,13 @@ def test_documented_routes_respond(settings):
     assert routes, "no routes documented"
     with TestClient(create_app(settings, status_client=FakeStatus())) as client:
         latest = client.get("/api/latest").json()["items"][0]["product"]["urls"]
+        products = {p["key"]: p for p in client.get("/api/emwin/products").json()["products"]}
+        emwin = products["g10fdius"]["newest"]["urls"]  # radallak's newest is the escaping symlink
         for route in routes:
             if route.startswith("GET /img/"):
-                url = latest["original"] if "original" in route else latest["thumb"]
-                stale = re.sub(r"\.\d+\.(webp|png)$", r".1.\1", url)
+                urls = emwin if route.startswith("GET /img/emwin/") else latest
+                url = urls["original"] if "original" in route else urls["thumb"]
+                stale = re.sub(r"\.\d+\.(webp|png|gif|jpg)$", r".1.\1", url)
                 assert client.get(url).status_code == 200, route
                 assert client.get(stale, follow_redirects=False).status_code == 302, route
                 continue

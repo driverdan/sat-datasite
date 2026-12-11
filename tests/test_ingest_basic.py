@@ -8,7 +8,17 @@ import sys
 
 from sat_datasite import db
 from sat_datasite.ingest import InlineExecutor, Ingestor, walk
-from tests.conftest import NOW, OLD_MTIME, build_tree, write_png
+from tests.conftest import (
+    EMWIN_NWS,
+    LRIT_PAC24,
+    NOW,
+    OLD_MTIME,
+    RADALLAK_A,
+    RADALLAK_B,
+    RADALLAK_LINK,
+    build_tree,
+    write_png,
+)
 
 
 def make_ingestor(settings, clock=lambda: NOW, **kw):
@@ -45,6 +55,31 @@ def test_walk_finds_only_layout_conforming_products(tree):
     assert "product.cbor" not in names
     assert not any(r.startswith("L2/") and "G19_13_" in r for r in result.files)
     assert len(result.files) == 13
+
+
+def test_walk_finds_emwin_images_and_lrit_charts(tree):
+    result = walk(tree.root)
+    rels = set(result.emwin_files)
+    assert len(rels) == 10
+    assert f"{EMWIN_NWS}/{RADALLAK_A}" in rels and f"{EMWIN_NWS}/{RADALLAK_B}" in rels
+    assert f"{EMWIN_NWS}/{RADALLAK_LINK}" in rels
+    assert f"IMAGES/{LRIT_PAC24}" in rels
+    assert not any("Text/" in r or r.endswith("notes.bin") or "abc.lrit" in r for r in rels)
+    assert result.listed_emwin_dirs == {"EMWIN/NWS", "EMWIN/GOES", "EMWIN/Text", "IMAGES"}
+    lrit = result.emwin_files[f"IMAGES/{LRIT_PAC24}"]
+    assert (lrit.dir_relpath, lrit.name.source, lrit.name.seq) == ("IMAGES", "lrit", "")
+    a = result.emwin_files[f"{EMWIN_NWS}/{RADALLAK_A}"]
+    assert (a.dir_relpath, a.name.product_id, a.name.seq) == ("EMWIN/NWS", "RADALLAK", "002138")
+    assert len(result.files) == 13  # imagery unchanged
+
+
+def test_walk_without_emwin_is_silent(tree, caplog):
+    shutil.rmtree(tree.emwin)
+    with caplog.at_level(logging.WARNING):
+        result = walk(tree.root)
+    assert not caplog.records
+    assert set(result.emwin_files) == {f"IMAGES/{LRIT_PAC24}"}
+    assert result.listed_emwin_dirs == {"IMAGES"}
 
 
 def test_new_scan_discovered_with_utc_start(settings):

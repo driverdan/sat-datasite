@@ -18,9 +18,9 @@ openspec validate <change> --strict       # validate planning artifacts
 
 | Path | Role |
 |---|---|
-| `src/sat_datasite/naming.py` | **The only place that knows SatDump's path and filename formats.** Scan dir regex, band/composite patterns (`IMAGES/`), the L2 derived-product pattern and table (`L2/`), the root → parser map, ABI band table, LUT lookup, slug and key rules, timestamp conversions. |
-| `src/sat_datasite/ingest.py` | Walk → diff → index update (with delete guard) → job queue → process pool → results. Also startup recovery and `ingest_health`. |
-| `src/sat_datasite/derivatives.py` | Runs in worker processes: decode, colorize derived products, resize, atomic WebP write. No DB access. |
+| `src/sat_datasite/naming.py` | **The only place that knows SatDump's path and filename formats.** Scan dir regex, band/composite patterns (`IMAGES/`), the L2 derived-product pattern and table (`L2/`), the root → parser map, ABI band table, LUT lookup, slug and key rules, timestamp conversions. Also the EMWIN and LRIT filename patterns, the EMWIN product/subject catalog (`EMWIN_PRODUCTS`, `emwin_product`) and EMWIN image IDs. |
+| `src/sat_datasite/ingest.py` | Walk → diff → index update (with delete guard) → job queue → process pool → results. Also startup recovery and `ingest_health`. Two job tables share one lifecycle: `products` (imagery, L2) and `emwin_images` (EMWIN, LRIT charts); a `Job` names its `table`. |
+| `src/sat_datasite/derivatives.py` | Runs in worker processes: decode, colorize derived products, resize, atomic WebP write (lossless display for palette sources). No DB access. |
 | `src/sat_datasite/db.py` | Connection helper, append-only `MIGRATIONS`, and all read queries. |
 | `src/sat_datasite/status.py` | SatDump `/api` client (2 s timeout, 5 s cache) and per-sector freshness. |
 | `src/sat_datasite/web/` | FastAPI app factory `create_app(settings, status_client=, clock=)`, `urls.py` URL builders, Jinja templates, vendored `htmx.min.js` (2.0.4) and L2 color tables (`static/lut/`). |
@@ -35,6 +35,7 @@ openspec validate <change> --strict       # validate planning artifacts
 - **A product is visible only when `status = 'ready'`.** A row becomes ready only after both derivatives are fully written (`*.tmp`, then `os.replace`). Don't add any other path to visibility.
 - **Migrations are append-only.** Add a new entry to `db.MIGRATIONS`; never edit an applied one. Both processes run `migrate()` concurrently under `BEGIN IMMEDIATE`.
 - **Removals go through the delete guard** in `Ingestor.update_index`. It works per walk root (`IMAGES/`, `L2/`; a row's root is the first segment of its scan's `dir_relpath`). Never delete index rows for a root, satellite or sector whose directory wasn't listed successfully in the current pass.
+  - EMWIN rows are guarded per directory (`emwin_images.dir_relpath`: each `EMWIN/<folder>`, and `IMAGES` for LRIT charts). Both the listing check and the bulk-removal fraction apply to each directory on its own, separately from imagery. An empty-but-listed `IMAGES/` is caught only by that fraction.
 - **Serve files only via DB-stored relpaths and a `realpath` containment check**, as the `/img/` route does. Never build a filesystem path from URL text.
 
 ## SatDump data facts (verified against real output)
@@ -62,13 +63,20 @@ These are why the code looks the way it does. Don't "simplify" them away.
 - **Derived derivatives are colorized** with SatDump's LUTs, vendored in `src/sat_datasite/web/static/lut/` (see the `NOTICE` there; GPL-3.0). That one copy is used by the workers and served as the color scale on the image page.
   - Colorize at full resolution, *then* resize. Value 0 becomes transparent. Colorized images resample with BOX, not Lanczos, which rings at no-data edges.
   - A derivative's version is only the source mtime. **Changing a LUT doesn't regenerate existing derivatives:** delete the `derived` products' derivatives (or the cache) to recolor.
-- **Size:** about 28.5k PNGs and about 150 GB; Full Disk PNGs are up to 42 MB, 5424². A full walk takes about 0.5 s, and a full backfill about 53 min at 4 workers. Derivatives come to about 6 GB (about 4% of source).
+- **EMWIN images live in flat folders,** `EMWIN/{GOES,Himawari,Meteosat,NWS}/Z_<TTAAii><CCCC><DDHHMM>_C_KWIN_<YYYYMMDDhhmmss>_<seq>-<prio>-<PRODUCTID>.{GIF,JPG,PNG}`, about 30k images over 40 product IDs. `EMWIN/Text/` holds about 51k bulletins, which are ignored (matched by name, never stat'ed).
+  - **The WMO `DDHHMM` repeats every 12 hours.** The image time is the 14-digit KWIN timestamp.
+  - **About 2% of files share a product and KWIN time but are different images** (e.g. radar valid 21:08 vs 21:12). Only the 6-digit sequence number differs: it's under 100 apart within a pair and wraps at 10⁶ across days. That's why EMWIN image IDs always carry it (`20261120T211529Z-002141`) and the table is unique on `(key, issued_time, seq)`.
+  - Modes are P (GIF), RGB (JPG) and RGB/RGBA (PNG), single-frame, at most 2,200×1,700. Files arrive whole, 0–25 min after the KWIN time.
+  - **LRIT charts** sit loose in `IMAGES/` as `<YYYYMMDDhhmmss>-<name>.lrit.gif` (about 2.2k, 19 names, up to 2,448×1,584). They're indexed with EMWIN, never as imagery scans.
+  - **Decode failures are normal:** 4 EMWIN files are truncated, and 48 of 2,242 LRIT GIFs (2.1%) fail with "broken data stream" (as of 2026-12-11). They stay `error` rows and are never shown.
+- **Size:** about 28.5k PNGs and about 150 GB; Full Disk PNGs are up to 42 MB, 5424². A full walk takes about 0.5 s, and a full backfill about 53 min at 4 workers. Derivatives come to about 6 GB (about 4% of source). EMWIN/LRIT derivatives are far larger relative to source, about 65%, because palette displays are lossless.
 
 ## Testing conventions
 
 - **Tests are deterministic.** Inject `clock=` into `Ingestor`, `create_app` and `ingest_health`. Never `sleep`.
 - **Use `InlineExecutor`** (`executor_factory=lambda n: InlineExecutor()`) to run jobs in-process. Use the real `process_pool_factory` only for pool/crash tests. Job functions passed to a real pool must be top-level and picklable.
-- **Fixture tree.** `build_tree()` gives all files `OLD_MTIME`, so they're settled at `NOW`. It covers a truncated PNG, a symlink that escapes the data root, a `_1.png` duplicate, `product.cbor`, a non-conforming directory, `Unknown/`, a loose `.lrit.gif`, 500² Mesoscale images and RGBA composites. Its `L2/` tree has TPW at a start time shared with an imagery scan, ACHA and an unknown `XYZ` at an L2-only start time, `product.cbor` and a misplaced band file. Expected counts: 13 product files, 12 ready, 1 error.
+- **Fixture tree.** `build_tree()` gives all files `OLD_MTIME`, so they're settled at `NOW`. It covers a truncated PNG, a symlink that escapes the data root, a `_1.png` duplicate, `product.cbor`, a non-conforming directory, `Unknown/`, a non-matching loose `abc.lrit.gif`, 500² Mesoscale images and RGBA composites. Its `L2/` tree has TPW at a start time shared with an imagery scan, ACHA and an unknown `XYZ` at an L2-only start time, `product.cbor` and a misplaced band file. Expected imagery counts: 13 product files, 12 ready, 1 error.
+  - Its `EMWIN/` tree has a `RADALLAK` pair with the same KWIN time but different sequence numbers, a palette GIF with transparency, a truncated GIF, `IMGFNT00` and `IMGFNT06` (one product), an unknown-ID RGBA PNG, a symlink that escapes the data root, an RGB JPG in `GOES/`, a `Text/` bulletin and a non-matching file. `IMAGES/` also holds one valid LRIT chart. Expected EMWIN counts (`emwin_images`): 10 indexed (9 EMWIN, 1 LRIT), 9 ready, 1 error; 6 visible products in 5 subjects.
 - **Status mocking.** Mock SatDump with `respx`. `TestClient` traffic doesn't go through respx, so don't add pass-through routes.
 - **The README is tested.** `tests/test_readme.py` fails if the settings table drifts from `Settings`, or if a documented route has no example or doesn't respond. When you add a setting or a route, update the README table, and for routes, `ROUTE_EXAMPLES`.
 

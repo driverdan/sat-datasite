@@ -187,3 +187,173 @@ def ts_from_slug(slug: str) -> str | None:
     except ValueError:
         return None
     return format_iso(dt)
+
+
+# ---------------------------------------------------------------- EMWIN and LRIT images
+#
+# EMWIN: EMWIN/<folder>/Z_<TTAAii><CCCC><DDHHMM>_C_KWIN_<YYYYMMDDhhmmss>_<seq>-<prio>-<ID>.<EXT>
+#   The WMO DDHHMM field repeats every 12 hours; the KWIN timestamp is the image time.
+#   Two files can share an ID and KWIN time and still be different images: only the
+#   6-digit sequence number (which wraps at 10^6) tells them apart.
+# LRIT:  IMAGES/<YYYYMMDDhhmmss>-<name>.lrit.gif (loose files next to the satellite dirs).
+
+EMWIN_ROOT = "EMWIN"
+EMWIN_FILE_RE = re.compile(
+    r"^Z_[A-Z0-9]{6}[A-Z]{4}\d{6}_C_KWIN_(\d{14})_(\d{6})-\d-([A-Z0-9]+)\.(GIF|JPG|PNG)$"
+)
+LRIT_FILE_RE = re.compile(r"^(\d{14})-([A-Za-z0-9][A-Za-z0-9_]*)\.lrit\.gif$")
+EMWIN_IMAGE_ID_RE = re.compile(r"^(\d{8}T\d{6}Z)(?:-(\d{6}))?$")
+
+# Subjects in catalog display order; unknown products go to the last one.
+EMWIN_SUBJECTS = (
+    "Radar",
+    "Satellite",
+    "Surface analysis",
+    "Marine",
+    "Hazards & outlooks",
+    "Precipitation forecasts",
+    "Other",
+)
+OTHER_SUBJECT = "Other"
+
+# Raw EMWIN product ID or LRIT chart name -> (URL key, subject, display name).
+EMWIN_PRODUCTS: dict[str, tuple[str, str, str]] = {
+    # Radar mosaics, every 15 min
+    "RADREFUS": ("radrefus", "Radar", "CONUS radar"),
+    "RADALLAK": ("radallak", "Radar", "Alaska radar"),
+    "RADALLHI": ("radallhi", "Radar", "Hawaii radar"),
+    "RADALLPR": ("radallpr", "Radar", "Puerto Rico radar"),
+    "RADALLGU": ("radallgu", "Radar", "Guam radar"),
+    "RADNTHES": ("radnthes", "Radar", "Northeast radar"),
+    "RADSTHES": ("radsthes", "Radar", "Southeast radar"),
+    "RADGRTLK": ("radgrtlk", "Radar", "Great Lakes radar"),
+    "RADUMSVY": ("radumsvy", "Radar", "Upper Mississippi Valley radar"),
+    "RADSMSVY": ("radsmsvy", "Radar", "Southern Mississippi Valley radar"),
+    "RADSTHPL": ("radsthpl", "Radar", "Southern Plains radar"),
+    "RADRCKNT": ("radrcknt", "Radar", "Northern Rockies radar"),
+    "RADRCKST": ("radrckst", "Radar", "Southern Rockies radar"),
+    "RADPACNW": ("radpacnw", "Radar", "Pacific Northwest radar"),
+    "RADPACSW": ("radpacsw", "Radar", "Pacific Southwest radar"),
+    # Satellite imagery
+    "G10FDIUS": ("g10fdius", "Satellite", "GOES-West full disk IR"),
+    "G10CIRUS": ("g10cirus", "Satellite", "GOES-West western US IR"),
+    "G16CIRUS": ("g16cirus", "Satellite", "GOES-East CONUS IR"),
+    "G02HURUS": ("g02hurus", "Satellite", "GOES-East tropical Atlantic IR"),
+    "IMGSJUPR": ("imgsjupr", "Satellite", "Puerto Rico IR"),
+    "GMS008JA": ("gms008ja", "Satellite", "Himawari full disk IR"),
+    "INDCIRUS": ("indcirus", "Satellite", "Meteosat Indian Ocean IR"),
+    # Surface analysis; the four WPC issue times are one product
+    "IMGFNT00": ("imgfnt", "Surface analysis", "WPC North America surface analysis"),
+    "IMGFNT06": ("imgfnt", "Surface analysis", "WPC North America surface analysis"),
+    "IMGFNT12": ("imgfnt", "Surface analysis", "WPC North America surface analysis"),
+    "IMGFNT18": ("imgfnt", "Surface analysis", "WPC North America surface analysis"),
+    "CSA001US": ("csa001us", "Surface analysis", "NHC Caribbean surface analysis"),
+    "NPSA01US": ("npsa01us", "Surface analysis", "OPC Pacific surface analysis"),
+    "USA_latest": ("lrit-usa", "Surface analysis", "Unified surface analysis"),
+    "CAR_latest": ("lrit-car", "Surface analysis", "Caribbean surface analysis"),
+    "EPAC_latest": ("lrit-epac", "Surface analysis", "Eastern Pacific surface analysis"),
+    "GULF_latest": ("lrit-gulf", "Surface analysis", "Gulf surface analysis"),
+    "WATL_latest": ("lrit-watl", "Surface analysis", "Southwest North Atlantic surface analysis"),
+    # Marine (TAFB charts over LRIT, plus sea ice)
+    "atl48_latestBW": ("lrit-atl48", "Marine", "Atlantic 48 h wind and wave forecast"),
+    "atl72_latestBW": ("lrit-atl72", "Marine", "Atlantic 72 h wind and wave forecast"),
+    "atl48per_latest": ("lrit-atl48per", "Marine", "Atlantic 48 h wave period and direction"),
+    "atl72per_latestBW": ("lrit-atl72per", "Marine", "Atlantic 72 h wave period and direction"),
+    "atlsea_latestBW": ("lrit-atlsea", "Marine", "Atlantic sea state analysis"),
+    "atlsfc24_latestBW": ("lrit-atlsfc24", "Marine", "Atlantic 24 h surface forecast"),
+    "atlsfc48_latestBW": ("lrit-atlsfc48", "Marine", "Atlantic 48 h surface forecast"),
+    "atlsfc72_latestBW": ("lrit-atlsfc72", "Marine", "Atlantic 72 h surface forecast"),
+    "pac24_latestBW": ("lrit-pac24", "Marine", "Eastern Pacific 24 h wind and wave forecast"),
+    "pac48_latestBW": ("lrit-pac48", "Marine", "Eastern Pacific 48 h wind and wave forecast"),
+    "pac48per_latestBW": (
+        "lrit-pac48per", "Marine", "Eastern Pacific 48 h wave period and direction"
+    ),
+    "pacsfc24_latestBW": ("lrit-pacsfc24", "Marine", "Eastern Pacific 24 h surface forecast"),
+    "pacsfc48_latestBW": ("lrit-pacsfc48", "Marine", "Eastern Pacific 48 h surface forecast"),
+    "pacsfc72_latestBW": ("lrit-pacsfc72", "Marine", "Eastern Pacific 72 h surface forecast"),
+    "NPIC01US": ("npic01us", "Marine", "Alaska sea ice concentration"),
+    # Hazards and outlooks
+    "IMGWWAUS": ("imgwwaus", "Hazards & outlooks", "Watches, warnings and advisories"),
+    "MODDY1US": ("moddy1us", "Hazards & outlooks", "SPC day 1 convective outlook"),
+    "MODDY2US": ("moddy2us", "Hazards & outlooks", "SPC day 2 convective outlook"),
+    "MOD94SUS": ("mod94sus", "Hazards & outlooks", "WPC day 1 excessive rainfall outlook"),
+    "USHZTHRT": ("ushzthrt", "Hazards & outlooks", "WPC 3–7 day hazards outlook"),
+    "GPHJ88US": ("gphj88us", "Hazards & outlooks", "Significant river flood outlook"),
+    # Precipitation forecasts
+    "MODQP1US": ("modqp1us", "Precipitation forecasts", "WPC day 1 QPF"),
+    "MODQP2US": ("modqp2us", "Precipitation forecasts", "WPC day 2 QPF"),
+    "MOD91EUS": ("mod91eus", "Precipitation forecasts", "WPC 6-hour QPF, first period"),
+    "MOD93SUS": ("mod93sus", "Precipitation forecasts", "WPC 6-hour QPF, later period"),
+    "MOD96FBW": ("mod96fbw", "Precipitation forecasts", "WPC fronts and weather type forecast"),
+}
+
+
+@dataclass(frozen=True)
+class EmwinName:
+    source: str  # "emwin" | "lrit"
+    product_id: str  # raw EMWIN ID or LRIT chart name
+    issued_iso: str  # ISO UTC
+    seq: str  # 6 digits for EMWIN, "" for LRIT
+    ext: str  # lowercase source extension: gif | jpg | png
+
+
+def _iso_from_14(digits: str) -> str | None:
+    try:
+        dt = datetime.strptime(digits, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    return format_iso(dt)
+
+
+def parse_emwin_file(filename: str) -> EmwinName | None:
+    """Identify an EMWIN image file, or None if the name does not match SatDump's form."""
+    m = EMWIN_FILE_RE.match(filename)
+    if not m:
+        return None
+    issued = _iso_from_14(m.group(1))
+    if issued is None:
+        return None
+    return EmwinName("emwin", m.group(3), issued, m.group(2), m.group(4).lower())
+
+
+def parse_lrit_file(filename: str) -> EmwinName | None:
+    """Identify a loose ``IMAGES/*.lrit.gif`` chart, or None."""
+    m = LRIT_FILE_RE.match(filename)
+    if not m:
+        return None
+    issued = _iso_from_14(m.group(1))
+    if issued is None:
+        return None
+    return EmwinName("lrit", m.group(2), issued, "", "gif")
+
+
+def emwin_product(product_id: str) -> tuple[str, str, str]:
+    """(key, subject, display name) for a raw EMWIN ID or LRIT chart name.
+
+    Unknown EMWIN IDs ([A-Z0-9]) get their lowercased ID as key; unknown LRIT names get
+    ``lrit-`` plus a slug of the full name (suffix kept, so ``foo_latest`` and
+    ``foo_latestBW`` stay apart). Both go to subject Other with the raw ID as name.
+    """
+    known = EMWIN_PRODUCTS.get(product_id)
+    if known:
+        return known
+    if re.fullmatch(r"[A-Z0-9]+", product_id):
+        return product_id.lower(), OTHER_SUBJECT, product_id
+    return f"lrit-{slugify(product_id)}", OTHER_SUBJECT, product_id
+
+
+def emwin_image_id(issued_iso: str, seq: str) -> str:
+    """URL ID of an image: ``20261120T211529Z-002141`` (EMWIN) or ``20261114T230000Z`` (LRIT)."""
+    ts = ts_slug(issued_iso)
+    return f"{ts}-{seq}" if seq else ts
+
+
+def parse_emwin_image_id(image_id: str) -> tuple[str, str] | None:
+    """``(issued_iso, seq)`` from a URL image ID, or None if malformed."""
+    m = EMWIN_IMAGE_ID_RE.match(image_id)
+    if not m:
+        return None
+    issued = ts_from_slug(m.group(1))
+    if issued is None:
+        return None
+    return issued, m.group(2) or ""

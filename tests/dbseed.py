@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-from sat_datasite.naming import ROOT_PARSERS, slugify
+from sat_datasite.naming import ROOT_PARSERS, emwin_product, slugify
 
 
 def add_scan(
@@ -46,6 +46,33 @@ def add_product(
             status,
             f"t/{scan_id}/{name.key}.thumb.webp" if status == "ready" else None,
             f"t/{scan_id}/{name.key}.display.webp" if status == "ready" else None,
+        ),
+    )
+    return cur.lastrowid
+
+
+def add_emwin(
+    conn: sqlite3.Connection,
+    product_id: str,
+    issued: str,
+    seq: str = "000001",
+    *,
+    source: str = "emwin",
+    status: str = "ready",
+    mtime_ns: int = 1_000_000_000,
+) -> int:
+    """Seed one ``emwin_images`` row; LRIT rows pass ``source='lrit'`` and ``seq=''``."""
+    key = emwin_product(product_id)[0]
+    folder = "IMAGES" if source == "lrit" else "EMWIN/NWS"
+    rel = f"{folder}/{product_id}-{issued}-{seq}.GIF"
+    cur = conn.execute(
+        "INSERT INTO emwin_images (source, product_id, key, issued_time, seq, dir_relpath, "
+        "src_relpath, src_size, src_mtime_ns, width, height, status, thumb_relpath, "
+        "display_relpath) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 10, 10, ?, ?, ?)",
+        (
+            source, product_id, key, issued, seq, folder, rel, mtime_ns, status,
+            f"e/{key}/{seq}.thumb.webp" if status == "ready" else None,
+            f"e/{key}/{seq}.display.webp" if status == "ready" else None,
         ),
     )
     return cur.lastrowid

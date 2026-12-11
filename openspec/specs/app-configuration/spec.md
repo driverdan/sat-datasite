@@ -7,7 +7,7 @@ Defines how the application is configured and deployed: environment-variable set
 ## Requirements
 
 ### Requirement: Environment-based configuration
-The system SHALL read its settings from environment variables, each with a documented default. The settings are: data directory, cache directory, database path, SatDump status URL, listen host and port, ingest poll interval, file settle interval, decode retry backoff cap, ingest worker count, thumbnail and display sizes, default product fallback order, bulk-removal safety fraction, and per-sector staleness thresholds.
+The system SHALL read its settings from environment variables, each with a documented default. The settings are: data directory, cache directory, database path, SatDump status URL, listen host and port, ingest poll interval, file settle interval, decode retry backoff cap, ingest worker count, thumbnail and display sizes, default product fallback order, bulk-removal safety fraction, per-sector staleness thresholds, and the EMWIN staleness threshold.
 
 #### Scenario: Defaults
 - **WHEN** the container starts with no settings overridden
@@ -16,6 +16,10 @@ The system SHALL read its settings from environment variables, each with a docum
 #### Scenario: Override data path
 - **WHEN** the data directory variable is set to `/srv/satdump`
 - **THEN** scans are discovered under `/srv/satdump/IMAGES/`
+
+#### Scenario: EMWIN threshold default
+- **WHEN** the EMWIN staleness threshold is not set
+- **THEN** the EMWIN feed is flagged stale after 45 minutes without a new `EMWIN/` image
 
 ### Requirement: Configuration validation at startup
 The system SHALL validate its configuration at startup. It SHALL exit with a non-zero status and a message naming the bad setting if: the data directory does not exist or is unreadable; it contains no `IMAGES/` directory (ingest only); or the cache directory or database location is not writable.

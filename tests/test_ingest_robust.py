@@ -5,6 +5,7 @@ import logging
 import os
 import shutil
 from concurrent.futures import Future
+from concurrent.futures.process import BrokenProcessPool
 from pathlib import Path
 
 import pytest
@@ -259,6 +260,9 @@ def test_deleted_scan_dir_removed_with_derivatives(settings, tree):
 def test_empty_images_dir_removes_nothing(settings, tree, caplog):
     ing = _ready_all(settings)
     before = ing.conn.execute("SELECT COUNT(*) FROM products").fetchone()[0]
+    lrit = "SELECT COUNT(*) FROM emwin_images WHERE dir_relpath = 'IMAGES'"
+    lrit_before = ing.conn.execute(lrit).fetchone()[0]
+    assert lrit_before == 1
     shutil.move(tree.images, tree.root / "IMAGES.moved")
     tree.images.mkdir()
     with caplog.at_level(logging.WARNING):
@@ -266,6 +270,11 @@ def test_empty_images_dir_removes_nothing(settings, tree, caplog):
     assert stats.removed == 0
     assert ing.conn.execute("SELECT COUNT(*) FROM products").fetchone()[0] == before
     assert "missing or unreadable" in caplog.text
+    # The LRIT charts live directly in IMAGES/, which *was* listed: the per-directory
+    # fraction is what keeps them.
+    assert (stats.emwin_removed, stats.emwin_removal_skipped) == (0, 1)
+    assert ing.conn.execute(lrit).fetchone()[0] == lrit_before
+    assert "delete guard" in caplog.text and "IMAGES/" in caplog.text
     ing.close()
 
 
@@ -328,23 +337,27 @@ def test_delete_guard_blocks_large_removal(tmp_path, tree, caplog):
 
 
 def test_newest_scan_processed_first(settings):
+    """Imagery and EMWIN work is interleaved by time: scan start or EMWIN issue time."""
     order = []
 
     def recording(job):
-        order.append(job.src_path)
+        order.append(job)
         return make_derivatives(job)
 
     ing = inline(settings, job_fn=recording)
     ing.walk_and_index()
     process_all(ing)
-    scan_times = [
-        ing.conn.execute(
-            "SELECT s.start_time FROM products p JOIN scans s ON s.id=p.scan_id WHERE src_relpath=?",
-            (str(Path(p).relative_to(settings.data_dir)),),
-        ).fetchone()[0]
-        for p in order
-    ]
-    assert scan_times == sorted(scan_times, reverse=True)
+    times = []
+    for job in order:
+        rel = str(Path(job.src_path).relative_to(settings.data_dir))
+        if job.table == "products":
+            sql = ("SELECT s.start_time FROM products p JOIN scans s ON s.id=p.scan_id "
+                   "WHERE src_relpath=?")
+        else:
+            sql = "SELECT issued_time FROM emwin_images WHERE src_relpath=?"
+        times.append(ing.conn.execute(sql, (rel,)).fetchone()[0])
+    assert {j.table for j in order} == {"products", "emwin_images"}
+    assert times == sorted(times, reverse=True)
     ing.close()
 
 
@@ -389,6 +402,28 @@ def test_worker_crash_recovers(settings, tree):
     assert r["status"] == "ready"
     assert r["worker_deaths"] >= 1
     Image.open(settings.cache_dir / r["thumb_relpath"]).verify()
+
+
+class _BrokenOnFirstSubmit(InlineExecutor):
+    """Like a pool whose crash is only noticed when the next job is submitted."""
+
+    broke = False
+
+    def submit(self, fn, /, *args, **kwargs):  # type: ignore[override]
+        if not _BrokenOnFirstSubmit.broke:
+            _BrokenOnFirstSubmit.broke = True
+            raise BrokenProcessPool("worker died")
+        return super().submit(fn, *args, **kwargs)
+
+
+def test_pool_broken_at_submit_requeues_batch_and_finishes(settings):
+    _BrokenOnFirstSubmit.broke = False
+    ing = Ingestor(settings, clock=lambda: NOW, executor_factory=lambda n: _BrokenOnFirstSubmit())
+    ing.run_once()
+    conn = db.connect(settings.db_path)
+    statuses = dict(conn.execute("SELECT status, COUNT(*) FROM products GROUP BY status"))
+    assert statuses == {"ready": 12, "error": 1}  # nothing stuck in processing or pending
+    conn.close()
 
 
 def test_repeated_worker_death_marks_error(tmp_path, tree):
@@ -482,3 +517,53 @@ def test_ingest_health(settings):
     limit = settings.health_stale_passes * settings.poll_seconds
     ok, msg = ingest_health(settings, now=NOW + limit + 1)
     assert not ok and "unhealthy" in msg
+
+
+# ------------------------------------------------------------------ EMWIN derivative modes
+
+
+def _is_lossless_webp(path) -> bool:
+    data = Path(path).read_bytes()
+    return b"VP8L" in data[:64]  # lossy WebP uses a "VP8 " chunk instead
+
+
+def _palette(path, transparency=None, size=(300, 200), fmt="GIF"):
+    im = Image.new("P", size, 0)
+    im.putpalette([255, 255, 255, 200, 30, 30, 30, 160, 60] + [0] * (256 - 3) * 3)
+    im.paste(1, (20, 20, 120, 120))
+    im.paste(2, (150, 40, 280, 180))
+    save = {"transparency": transparency} if transparency is not None else {}
+    im.save(path, format=fmt, **save)
+    return path
+
+
+def test_palette_with_transparency_and_rgba_keep_alpha(tmp_path):
+    gif = _palette(tmp_path / "radar.GIF", transparency=0)
+    res = make_derivatives(_job(tmp_path, gif, thumb=100))
+    for p in res.paths.values():
+        out = Image.open(p)
+        assert out.mode == "RGBA"
+        assert out.getpixel((0, 0))[3] == 0  # palette index 0 was transparent
+    png = write_png(tmp_path / "x.PNG", size=(64, 64), mode="RGBA", color=(1, 2, 3, 0))
+    res = make_derivatives(_job(tmp_path, png))
+    assert Image.open(res.paths["display"]).getpixel((5, 5))[3] == 0
+    jpg = tmp_path / "sat.JPG"
+    Image.new("RGB", (64, 64), (40, 80, 160)).save(jpg, format="JPEG")
+    res = make_derivatives(_job(tmp_path, jpg))
+    assert {Image.open(p).mode for p in res.paths.values()} == {"RGB"}
+
+
+def test_palette_display_is_lossless_thumb_is_not(tmp_path):
+    gif = _palette(tmp_path / "chart.GIF")
+    res = make_derivatives(_job(tmp_path, gif, thumb=100))
+    assert _is_lossless_webp(res.paths["display"])
+    assert not _is_lossless_webp(res.paths["thumb"])
+    expected = Image.open(gif).convert("RGB")
+    assert Image.open(res.paths["display"]).convert("RGB").tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize("mode", ["L", "RGB", "RGBA"])
+def test_imagery_derivatives_stay_lossy(tmp_path, mode):
+    src = write_png(tmp_path / "b.png", size=(300, 200), mode=mode)
+    res = make_derivatives(_job(tmp_path, src))
+    assert not any(_is_lossless_webp(p) for p in res.paths.values())

@@ -32,6 +32,7 @@ All settings are environment variables with the `SATDS_` prefix.
 | `SATDS_STALE_MINUTES_FULL_DISK` | `90` | A Full Disk feed is stale after this many minutes without a new file. |
 | `SATDS_STALE_MINUTES_MESOSCALE` | `45` | A Mesoscale feed is stale after this many minutes without a new file. |
 | `SATDS_STALE_MINUTES_GOES18_FULL_DISK` | `240` | The GOES-18 Full Disk feed is stale after this many minutes without a new file. |
+| `SATDS_STALE_MINUTES_EMWIN` | `45` | The EMWIN feed is stale after this many minutes without a new EMWIN file (radar comes every 15 minutes). LRIT charts don't count. |
 <!-- settings-table:end -->
 
 ## Pages and API
@@ -41,6 +42,8 @@ URLs use natural keys only (satellite, sector, scan time, product), so they stay
 <!-- routes-table:start -->
 URLs name the product first and the scan time last. `{key}` is a product key such as `band-13`, `abi-false-color` or `tpw`. `{ts}` is the scan start time, as in `20261211T100020Z`.
 
+EMWIN images and the LRIT charts have their own section under `/emwin/`, with no satellite or sector. Their `{key}` is a product key such as `radallak`, `imgfnt` or `lrit-pac24`. An EMWIN image `{id}` is the issue time plus the 6-digit EMWIN sequence number, as in `20261120T211529Z-002141`, because two different images of one product can share an issue time. An LRIT chart `{id}` is the time alone, as in `20261120T120000Z`.
+
 | Route | Returns |
 |---|---|
 | `GET /` | Latest image of each satellite/sector's default product. Refreshes every 60 s. |
@@ -49,10 +52,17 @@ URLs name the product first and the scan time last. `{key}` is a product key suc
 | `GET /{sat}/{sector}/{key}/{ts}/` | One product at one time, with older and newer links for that product, a switcher to every other product at its nearest time, and a color scale for derived products. |
 | `GET /img/{sat}/{sector}/{key}/{ts}/{thumb,display}.{version}.webp` | Derivative image, cached for a year (`immutable`). An out-of-date version redirects (302) to the current one. Derived (L2) products are colorized. |
 | `GET /img/{sat}/{sector}/{key}/{ts}/original.{version}.png` | Original PNG, byte-identical (grayscale for derived products). Cached for one day. |
+| `GET /emwin/` | EMWIN and LRIT products grouped by subject (Radar, Satellite, Surface analysis, Marine, …), each with its newest image. |
+| `GET /emwin/{key}/` | One EMWIN product's history, newest first. Query: `date=YYYY-MM-DD`, `page=N`. |
+| `GET /emwin/{key}/{id}/` | One EMWIN image with its issue time and older and newer links. |
+| `GET /img/emwin/{key}/{id}/{thumb,display}.{version}.webp` | EMWIN derivative image; caching and redirects as for imagery. |
+| `GET /img/emwin/{key}/{id}/original.{version}.{gif,jpg,png}` | Original EMWIN or LRIT file, byte-identical, with its own extension. Cached for one day. |
 | `GET /api/latest` | JSON: latest default-product image per satellite/sector. |
 | `GET /api/{sat}/{sector}/products` | JSON: the sector's products, each with its newest image. |
 | `GET /api/{sat}/{sector}/products/{key}` | JSON: one product's images, paginated. Same query parameters as the history page. |
 | `GET /api/{sat}/{sector}/times/{ts}` | JSON: every product at one scan time, from both `IMAGES/` and `L2/`, with thumbnail, display and original URLs. |
+| `GET /api/emwin/products` | JSON: EMWIN products with subject, display name and newest image. |
+| `GET /api/emwin/products/{key}` | JSON: one EMWIN product's images, paginated. Same query parameters as its history page. |
 | `GET /api/status` | JSON: receiver lock state, SNR, BER, and last-received time and stale flag per satellite/sector. |
 | `GET /partials/overview`, `GET /partials/status` | HTML fragments used for auto-refresh. |
 | `GET /healthz` | `200` when the index database can be read, otherwise `503`. |

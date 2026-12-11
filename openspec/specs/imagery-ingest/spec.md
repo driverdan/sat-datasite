@@ -29,6 +29,10 @@ The system SHALL discover image scans under `IMAGES/<satellite>/<sector>/<YYYY-M
 - **WHEN** `IMAGES/` contains a loose file such as `abc.lrit.gif`, an `Unknown/` directory, or a directory that does not match the layout
 - **THEN** no scan is indexed for them and ingest continues without error
 
+#### Scenario: LRIT charts are not scans
+- **WHEN** `IMAGES/20261114230000-pac24_latestBW.lrit.gif` exists
+- **THEN** no imagery scan or product is indexed for it; it is handled only as an EMWIN image
+
 ### Requirement: Product identification
 The system SHALL index each PNG in an `IMAGES/` scan directory as a product. A file named `G<NN>_<band>_<timestamp>.png` SHALL be a single ABI band, identified by band number. A file named `abi_<name>.png` SHALL be a composite named `<name>` with underscores shown as spaces. Other files SHALL be ignored, including duplicates with a numeric suffix (`..._1.png`).
 

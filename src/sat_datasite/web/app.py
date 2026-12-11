@@ -18,7 +18,16 @@ from fastapi.templating import Jinja2Templates
 
 from .. import db
 from ..config import Settings, get_settings
-from ..naming import KINDS, lut_file, parse_iso, ts_from_slug
+from ..naming import (
+    EMWIN_SUBJECTS,
+    KINDS,
+    emwin_image_id,
+    emwin_product,
+    lut_file,
+    parse_emwin_image_id,
+    parse_iso,
+    ts_from_slug,
+)
 from ..status import FreshnessCache, StatusClient
 from . import urls
 
@@ -29,6 +38,7 @@ PAGE_SIZE = 48
 DERIVATIVE_CACHE = "public, max-age=31536000, immutable"
 ORIGINAL_CACHE = "public, max-age=86400"
 KIND_LABELS = {"band": "Bands", "composite": "Composites", "derived": "Derived"}
+ORIGINAL_MEDIA = {"png": "image/png", "gif": "image/gif", "jpg": "image/jpeg"}
 
 
 def humanize_age(seconds: float | None) -> str:
@@ -78,6 +88,10 @@ def create_app(
         product_url=urls.product_url,
         image_page_url=urls.image_page_url,
         image_url=urls.image_url,
+        emwin_catalog_url=urls.emwin_catalog_url,
+        emwin_product_url=urls.emwin_product_url,
+        emwin_image_page_url=urls.emwin_image_page_url,
+        emwin_image_url=urls.emwin_image_url,
         humanize_age=humanize_age,
         utc_label=utc_label,
     )
@@ -113,7 +127,11 @@ def create_app(
 
     async def status_context(conn: sqlite3.Connection | None) -> dict:
         receiver = await status_client.get()
-        return {"receiver": receiver, "feeds": freshness.feeds(conn, now=clock())}
+        return {
+            "receiver": receiver,
+            "feeds": freshness.feeds(conn, now=clock()),
+            "emwin_feed": freshness.emwin(conn, now=clock()),
+        }
 
     def require_sector(conn, sat: str, sector: str) -> db.SectorRef:
         ref = db.find_sector(conn, sat, sector) if conn is not None else None
@@ -141,26 +159,16 @@ def create_app(
 
     # ------------------------------------------------------------ images
 
-    @app.get("/img/{sat}/{sector}/{key}/{ts}/{filename}")
-    def image(sat: str, sector: str, key: str, ts: str, filename: str, conn=Conn):
-        start = require_ts(ts)
-        if conn is None:
-            raise HTTPException(404)
-        m = urls.VARIANT_FILE_RE.match(filename)
-        o = urls.ORIGINAL_FILE_RE.match(filename)
-        if m:
-            variant, version = m.group(1), int(m.group(2))
-        elif o:
-            variant, version = "original", int(o.group(1))
-        else:
-            raise HTTPException(404)
-        row = db.get_product(conn, sat, sector, key, start)
-        if row is None:
-            raise HTTPException(404)
+    def serve_image(row, variant: str, version: int, current_url: str):
+        """Serve a derivative or the original of an indexed row (products or emwin_images).
+
+        Paths come only from the row's stored relpaths, and must resolve inside their root.
+        """
         if version != row["src_mtime_ns"]:
-            return RedirectResponse(urls.image_url(row, variant), status_code=302)
+            return RedirectResponse(current_url, status_code=302)
         if variant == "original":
-            root, rel, media, cache = settings.data_dir, row["src_relpath"], "image/png", ORIGINAL_CACHE
+            root, rel, cache = settings.data_dir, row["src_relpath"], ORIGINAL_CACHE
+            media = ORIGINAL_MEDIA[urls.source_ext(row)]
         else:
             root, rel, media, cache = (
                 settings.cache_dir,
@@ -175,6 +183,40 @@ def create_app(
         if not real.startswith(real_root + os.sep) or not os.path.isfile(real):
             raise HTTPException(404)
         return FileResponse(real, media_type=media, headers={"Cache-Control": cache})
+
+    def parse_image_filename(filename: str, original_re) -> tuple[str, int, str | None]:
+        """``(variant, version, original extension or None)``; 404 for anything else."""
+        m = urls.VARIANT_FILE_RE.match(filename)
+        if m:
+            return m.group(1), int(m.group(2)), None
+        o = original_re.match(filename)
+        if o:
+            return "original", int(o.group(1)), (o.group(2) if o.re.groups > 1 else "png")
+        raise HTTPException(404)
+
+    # Registered before the generic /img/{sat}/... route (and every EMWIN page route before
+    # its /{sat}/{sector}/... counterpart), so these paths are never read as sat/sector.
+    @app.get("/img/emwin/{key}/{image_id}/{filename}")
+    def emwin_image(key: str, image_id: str, filename: str, conn=Conn):
+        ident = parse_emwin_image_id(image_id)
+        if ident is None or conn is None:
+            raise HTTPException(404)
+        variant, version, ext = parse_image_filename(filename, urls.EMWIN_ORIGINAL_FILE_RE)
+        row = db.get_emwin_image(conn, key, *ident)
+        if row is None or (ext is not None and ext != urls.source_ext(row)):
+            raise HTTPException(404)
+        return serve_image(row, variant, version, urls.emwin_image_url(row, variant))
+
+    @app.get("/img/{sat}/{sector}/{key}/{ts}/{filename}")
+    def image(sat: str, sector: str, key: str, ts: str, filename: str, conn=Conn):
+        start = require_ts(ts)
+        if conn is None:
+            raise HTTPException(404)
+        variant, version, _ext = parse_image_filename(filename, urls.ORIGINAL_FILE_RE)
+        row = db.get_product(conn, sat, sector, key, start)
+        if row is None:
+            raise HTTPException(404)
+        return serve_image(row, variant, version, urls.image_url(row, variant))
 
     # ------------------------------------------------------------ shared page data
 
@@ -214,7 +256,82 @@ def create_app(
         groups = [(KIND_LABELS[k], [r for r in rows if r["kind"] == k]) for k in KINDS]
         return [(label, members) for label, members in groups if members]
 
+    # ------------------------------------------------------------ EMWIN data
+
+    def emwin_entry(row) -> dict:
+        """A row plus its catalog subject and display name, looked up now (never stored)."""
+        _key, subject, name = emwin_product(row["product_id"])
+        return {
+            **dict(row),
+            "subject": subject,
+            "name": name,
+            "image_id": emwin_image_id(row["issued_time"], row["seq"]),
+        }
+
+    def emwin_catalog(conn) -> list[tuple[str, list[dict]]]:
+        """Newest image of every visible product, grouped by subject (catalog order)."""
+        entries = [emwin_entry(r) for r in db.emwin_product_index(conn)] if conn else []
+        order = {subj: i for i, subj in enumerate(EMWIN_SUBJECTS)}
+        groups: dict[str, list[dict]] = {}
+        for e in sorted(entries, key=lambda e: (e["name"].lower(), e["key"])):
+            groups.setdefault(e["subject"], []).append(e)
+        return sorted(groups.items(), key=lambda g: order.get(g[0], len(order)))
+
+    def require_emwin_product(conn, key: str) -> dict:
+        row = db.newest_emwin_image(conn, key) if conn is not None else None
+        if row is None:
+            raise HTTPException(404, "unknown EMWIN product")
+        return emwin_entry(row)
+
+    def emwin_history(conn, key: str, date: str | None, page: int):
+        rows = db.list_emwin_images(
+            conn, key, date=date, limit=PAGE_SIZE + 1, offset=(page - 1) * PAGE_SIZE
+        )
+        return [emwin_entry(r) for r in rows[:PAGE_SIZE]], len(rows) > PAGE_SIZE
+
+    def emwin_image_json(e: dict) -> dict:
+        return {
+            "id": e["image_id"],
+            "issued_time": e["issued_time"],
+            "page_url": urls.emwin_image_page_url(e),
+            "width": e["width"],
+            "height": e["height"],
+            "urls": urls.emwin_image_urls(e),
+        }
+
+    def emwin_product_json(e: dict) -> dict:
+        return {"key": e["key"], "name": e["name"], "subject": e["subject"]}
+
     # ------------------------------------------------------------ JSON API
+
+    # EMWIN API routes come before /api/{sat}/{sector}/... so "emwin" is never a satellite.
+    @app.get("/api/emwin/products")
+    def api_emwin_products(conn=Conn):
+        return {
+            "products": [
+                {
+                    **emwin_product_json(e),
+                    "history_url": urls.emwin_product_url(e),
+                    "newest": emwin_image_json(e),
+                }
+                for _subject, entries in emwin_catalog(conn)
+                for e in entries
+            ]
+        }
+
+    @app.get("/api/emwin/products/{key}")
+    def api_emwin_product_images(
+        key: str, date: str | None = None, page: int = Query(1, ge=1), conn=Conn
+    ):
+        newest = require_emwin_product(conn, key)
+        items, has_more = emwin_history(conn, key, check_date(date), page)
+        return {
+            "product": emwin_product_json(newest),
+            "page": page,
+            "has_more": has_more,
+            "items": [emwin_image_json(e) for e in items],
+        }
+
 
     def product_json(row) -> dict:
         return {
@@ -260,6 +377,16 @@ def create_app(
                 }
                 for f in ctx["feeds"]
             ],
+            "emwin": (
+                {
+                    "last_received": e.last_received,
+                    "age_seconds": e.age_seconds,
+                    "stale": e.stale,
+                    "stale_after_minutes": e.threshold_minutes,
+                }
+                if (e := ctx["emwin_feed"])
+                else None
+            ),
         }
 
     @app.get("/api/{sat}/{sector}/products")
@@ -348,6 +475,59 @@ def create_app(
     @app.get("/partials/status", response_class=HTMLResponse)
     async def status_partial(request: Request, conn=Conn):
         return templates.TemplateResponse(request, "_status.html", await status_context(conn))
+
+    # EMWIN pages come before /{sat}/{sector}/... so /emwin/{key}/ is never a sector.
+    @app.get("/emwin/", response_class=HTMLResponse)
+    async def emwin_catalog_page(request: Request, conn=Conn):
+        return templates.TemplateResponse(
+            request,
+            "emwin_catalog.html",
+            {"groups": emwin_catalog(conn), **(await status_context(conn))},
+        )
+
+    @app.get("/emwin/{key}/", response_class=HTMLResponse)
+    async def emwin_product_page(
+        request: Request,
+        key: str,
+        date: str | None = None,
+        page: int = Query(1, ge=1),
+        conn=Conn,
+    ):
+        newest = require_emwin_product(conn, key)
+        date = check_date(date)
+        items, has_more = emwin_history(conn, key, date, page)
+        return templates.TemplateResponse(
+            request,
+            "emwin_product.html",
+            {
+                "product": newest,
+                "items": items,
+                "date": date or "",
+                "page": page,
+                "has_more": has_more,
+                **(await status_context(conn)),
+            },
+        )
+
+    @app.get("/emwin/{key}/{image_id}/", response_class=HTMLResponse)
+    async def emwin_image_page(request: Request, key: str, image_id: str, conn=Conn):
+        ident = parse_emwin_image_id(image_id)
+        row = db.get_emwin_image(conn, key, *ident) if ident and conn is not None else None
+        if row is None:
+            raise HTTPException(404, "no such image")
+        older = db.emwin_neighbor(conn, key, *ident, "older")
+        newer = db.emwin_neighbor(conn, key, *ident, "newer")
+        return templates.TemplateResponse(
+            request,
+            "emwin_image.html",
+            {
+                "e": emwin_entry(row),
+                "older": emwin_entry(older) if older else None,
+                "newer": emwin_entry(newer) if newer else None,
+                "original_ext": urls.source_ext(row).upper(),
+                **(await status_context(conn)),
+            },
+        )
 
     @app.get("/{sat}/{sector}/", response_class=HTMLResponse)
     async def sector_index(request: Request, sat: str, sector: str, conn=Conn):

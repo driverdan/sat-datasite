@@ -58,6 +58,34 @@ MIGRATIONS: list[str] = [
         value TEXT NOT NULL
     );
     """,
+    # 2: EMWIN images and LRIT charts (flat folders, no satellite/sector/scan)
+    """
+    CREATE TABLE emwin_images (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL,               -- emwin | lrit
+        product_id TEXT NOT NULL,           -- raw EMWIN ID or LRIT chart name
+        key TEXT NOT NULL,                  -- URL key
+        issued_time TEXT NOT NULL,          -- ISO UTC, from the KWIN / LRIT timestamp
+        seq TEXT NOT NULL DEFAULT '',       -- 6-digit sequence for EMWIN, '' for LRIT
+        dir_relpath TEXT NOT NULL,          -- delete-guard unit: EMWIN/<folder> or IMAGES
+        src_relpath TEXT NOT NULL UNIQUE,
+        src_size INTEGER NOT NULL,
+        src_mtime_ns INTEGER NOT NULL,
+        width INTEGER,
+        height INTEGER,
+        status TEXT NOT NULL DEFAULT 'pending',   -- pending | processing | ready | error
+        attempts INTEGER NOT NULL DEFAULT 0,
+        worker_deaths INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at REAL NOT NULL DEFAULT 0,
+        last_error TEXT,
+        thumb_relpath TEXT,
+        display_relpath TEXT,
+        UNIQUE (key, issued_time, seq)
+    );
+    CREATE INDEX emwin_by_key ON emwin_images (key, status, issued_time, seq);
+    CREATE INDEX emwin_by_status ON emwin_images (status, next_attempt_at);
+    CREATE INDEX emwin_by_source ON emwin_images (source, src_mtime_ns);
+    """,
 ]
 
 
@@ -409,3 +437,99 @@ def sector_products(conn: sqlite3.Connection, satellite: str, sector: str) -> li
         """,
         (satellite, sector),
     ).fetchall()
+
+
+# ---------------------------------------------------------------- EMWIN images and LRIT charts
+
+EMWIN_COLUMNS = """
+    e.source, e.product_id, e.key, e.issued_time, e.seq,
+    e.src_relpath, e.src_mtime_ns, e.width, e.height, e.thumb_relpath, e.display_relpath
+"""
+EMWIN_VISIBLE = "e.status = 'ready'"
+
+
+def emwin_product_index(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Each EMWIN product key with its newest visible image (unordered; group in Python)."""
+    return conn.execute(
+        f"""
+        SELECT * FROM (
+            SELECT {EMWIN_COLUMNS},
+                   ROW_NUMBER() OVER (
+                       PARTITION BY e.key ORDER BY e.issued_time DESC, e.seq DESC, e.id DESC
+                   ) AS rn
+            FROM emwin_images e
+            WHERE {EMWIN_VISIBLE}
+        )
+        WHERE rn = 1
+        """
+    ).fetchall()
+
+
+def get_emwin_image(
+    conn: sqlite3.Connection, key: str, issued_time: str, seq: str
+) -> sqlite3.Row | None:
+    """A visible EMWIN image by natural key (product key, issue time, sequence)."""
+    return conn.execute(
+        f"""
+        SELECT {EMWIN_COLUMNS} FROM emwin_images e
+        WHERE e.key = ? AND e.issued_time = ? AND e.seq = ? AND {EMWIN_VISIBLE}
+        """,
+        (key, issued_time, seq),
+    ).fetchone()
+
+
+def newest_emwin_image(conn: sqlite3.Connection, key: str) -> sqlite3.Row | None:
+    return conn.execute(
+        f"""
+        SELECT {EMWIN_COLUMNS} FROM emwin_images e
+        WHERE e.key = ? AND {EMWIN_VISIBLE}
+        ORDER BY e.issued_time DESC, e.seq DESC LIMIT 1
+        """,
+        (key,),
+    ).fetchone()
+
+
+def list_emwin_images(
+    conn: sqlite3.Connection,
+    key: str,
+    *,
+    date: str | None = None,
+    limit: int = 48,
+    offset: int = 0,
+) -> list[sqlite3.Row]:
+    """Visible images of one EMWIN product, newest first; ``date`` is UTC ``YYYY-MM-DD``."""
+    where = ["e.key = ?", EMWIN_VISIBLE]
+    params: list = [key]
+    if date:
+        where.append("substr(e.issued_time, 1, 10) = ?")
+        params.append(date)
+    return conn.execute(
+        f"""
+        SELECT {EMWIN_COLUMNS} FROM emwin_images e
+        WHERE {' AND '.join(where)}
+        ORDER BY e.issued_time DESC, e.seq DESC LIMIT ? OFFSET ?
+        """,
+        [*params, limit, offset],
+    ).fetchall()
+
+
+def emwin_neighbor(
+    conn: sqlite3.Connection, key: str, issued_time: str, seq: str, direction: str
+) -> sqlite3.Row | None:
+    """Nearest older (``direction='older'``) or newer visible image of an EMWIN product."""
+    op, order = ("<", "DESC") if direction == "older" else (">", "ASC")
+    return conn.execute(
+        f"""
+        SELECT {EMWIN_COLUMNS} FROM emwin_images e
+        WHERE e.key = ? AND (e.issued_time, e.seq) {op} (?, ?) AND {EMWIN_VISIBLE}
+        ORDER BY e.issued_time {order}, e.seq {order} LIMIT 1
+        """,
+        (key, issued_time, seq),
+    ).fetchone()
+
+
+def emwin_last_received(conn: sqlite3.Connection) -> int | None:
+    """Newest source mtime (ns) of any indexed EMWIN file, whatever its status (not LRIT)."""
+    return conn.execute(
+        "SELECT MAX(src_mtime_ns) FROM emwin_images WHERE source = 'emwin'"
+    ).fetchone()[0]
