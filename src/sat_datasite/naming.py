@@ -56,7 +56,7 @@ DERIVED_PRODUCTS: dict[str, tuple[str, str]] = {
 LUT_DIR = Path(__file__).parent / "web" / "static" / "lut"
 
 # Product kinds in display order.
-KINDS = ("band", "composite", "derived")
+KINDS = ("composite", "derived", "band")
 
 
 def slugify(text: str) -> str:

@@ -252,7 +252,7 @@ def create_app(
         return clock() - parse_iso(row["start_time"]).timestamp()
 
     def grouped(rows) -> list[tuple[str, list]]:
-        """Rows (already in display order) grouped by product kind, empty groups dropped."""
+        """Rows grouped by kind in KINDS order, keeping row order within a group; empty groups dropped."""
         groups = [(KIND_LABELS[k], [r for r in rows if r["kind"] == k]) for k in KINDS]
         return [(label, members) for label, members in groups if members]
 

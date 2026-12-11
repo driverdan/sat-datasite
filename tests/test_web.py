@@ -330,9 +330,8 @@ def test_switcher_goes_to_nearest_time(client):
     assert links["acha"] == ("/goes-19/full-disk/acha/20261211T104020Z/", "10:40 UTC")
     assert links["band-2"] == ("/goes-19/full-disk/band-2/20261211T101020Z/", "10:10 UTC")
     order = list(links)
-    assert order.index("band-13") < order.index("abi-false-color") < order.index("acha")
-    for heading in ("<h2>Bands</h2>", "<h2>Composites</h2>", "<h2>Derived</h2>"):
-        assert heading in html
+    assert order.index("abi-false-color") < order.index("acha") < order.index("band-13")
+    assert html.index("<h2>Composites</h2>") < html.index("<h2>Derived</h2>") < html.index("<h2>Bands</h2>")
     assert client.get(links["acha"][0]).status_code == 200
 
 
@@ -386,11 +385,17 @@ def test_derived_navigation_crosses_scan_dirs(client, settings, tree):
 # ------------------------------------------------------------------ sector index + history
 
 
+def test_sector_index_without_derived(client):
+    text = client.get("/goes-19/mesoscale-1/").text
+    assert "<h2>Derived</h2>" not in text
+    assert text.index("<h2>Composites</h2>") < text.index("<h2>Bands</h2>")
+
+
 def test_sector_index_grouped(client):
     r = client.get("/goes-19/full-disk/")
     assert r.status_code == 200
     text = r.text
-    assert text.index("<h2>Bands</h2>") < text.index("<h2>Composites</h2>") < text.index("<h2>Derived</h2>")
+    assert text.index("<h2>Composites</h2>") < text.index("<h2>Derived</h2>") < text.index("<h2>Bands</h2>")
     for key in ("band-2", "band-13", "abi-false-color", "tpw", "acha", "xyz"):
         assert f'data-product="{key}"' in text
     assert 'href="/goes-19/full-disk/tpw/"' in text  # history link

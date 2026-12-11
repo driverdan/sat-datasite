@@ -47,7 +47,7 @@ EMWIN images and the LRIT charts have their own section under `/emwin/`, with no
 | Route | Returns |
 |---|---|
 | `GET /` | Latest image of each satellite/sector's default product. Refreshes every 60 s. |
-| `GET /{sat}/{sector}/` | Every product of the sector, grouped as Bands, Composites and Derived, each with its newest image. |
+| `GET /{sat}/{sector}/` | Every product of the sector, grouped as Composites, Derived and Bands, each with its newest image. |
 | `GET /{sat}/{sector}/{key}/` | One product's history, newest first. Query: `date=YYYY-MM-DD`, `page=N`. |
 | `GET /{sat}/{sector}/{key}/{ts}/` | One product at one time, with older and newer links for that product, a switcher to every other product at its nearest time, and a color scale for derived products. |
 | `GET /img/{sat}/{sector}/{key}/{ts}/{thumb,display}.{version}.webp` | Derivative image, cached for a year (`immutable`). An out-of-date version redirects (302) to the current one. Derived (L2) products are colorized. |

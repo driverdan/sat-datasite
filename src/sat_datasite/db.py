@@ -196,7 +196,9 @@ SCAN_COLUMNS = """
     s.id AS scan_id, s.satellite, s.sector, s.sat_slug, s.sector_slug, s.start_time
 """
 
-# Display order of products everywhere: bands by number, composites by name, derived by code.
+# Product order of query results (and the JSON API): bands by number, composites by name,
+# derived by code. Grouped pages order the groups by naming.KINDS instead; within a group
+# this order still applies.
 KIND_RANK = "CASE p.kind WHEN 'band' THEN 0 WHEN 'composite' THEN 1 ELSE 2 END"
 PRODUCT_ORDER = f"{KIND_RANK}, p.band, p.display_name"
 # Overview fallback at equal time: composites, then bands, then derived (imagery first).
@@ -351,7 +353,7 @@ def nearest_images(
 ) -> list[sqlite3.Row]:
     """For each product of a satellite/sector, its visible image nearest to ``start_time``.
 
-    Ties go to the older image. Products are returned in display order.
+    Ties go to the older image. Products are returned in product order.
     """
     target = parse_iso(start_time)
     out = []
@@ -379,7 +381,7 @@ def nearest_images(
 def sector_product_index(
     conn: sqlite3.Connection, satellite: str, sector: str
 ) -> list[sqlite3.Row]:
-    """Each product of a satellite/sector with its newest visible image, in display order."""
+    """Each product of a satellite/sector with its newest visible image, in product order."""
     return conn.execute(
         f"""
         SELECT * FROM (
@@ -401,7 +403,7 @@ def sector_product_index(
 def products_at(
     conn: sqlite3.Connection, satellite: str, sector: str, start_time: str
 ) -> list[sqlite3.Row]:
-    """Every visible product at one start time, from all roots' scan rows, in display order."""
+    """Every visible product at one start time, from all roots' scan rows, in product order."""
     return conn.execute(
         f"""
         SELECT {SCAN_COLUMNS}, {PRODUCT_COLUMNS}
