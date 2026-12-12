@@ -42,6 +42,17 @@ ABI_BANDS: dict[int, str] = {
 }
 
 
+# SatDump composite presets named only by their bands (raw name after ``abi_`` -> shown name).
+# 789 is bands 7, 8, 9 as R, G, B; 7_13_15 is bands 7, 13, 15. Both are equalized per channel.
+COMPOSITE_NAMES: dict[str, str] = {
+    "789": "Shortwave IR + Water Vapor",
+    "7_13_15": "Shortwave + Longwave IR",
+}
+
+# Every composite is an ABI one, so this prefix on some SatDump preset names is dropped.
+ABI_PREFIX = "ABI "
+
+
 # SatDump L2 product code -> (description, LUT file under web/static/lut/).
 DERIVED_PRODUCTS: dict[str, tuple[str, str]] = {
     "ACHA": ("Cloud Top Height", "acha.png"),
@@ -128,12 +139,33 @@ def parse_image_file(filename: str) -> ProductName | None:
         )
     m = COMPOSITE_FILE_RE.match(filename)
     if m:
-        name = m.group(1).replace("_", " ").strip()
+        raw = m.group(1)
+        name = raw.replace("_", " ").strip()
+        # The key comes from the raw SatDump name so renames never move a URL.
         key = slugify(name)
         if not key:
             return None
-        return ProductName(kind="composite", key=key, display_name=name, band=None, description="")
+        return ProductName(
+            kind="composite",
+            key=key,
+            display_name=composite_display_name(raw),
+            band=None,
+            description="",
+        )
     return None
+
+
+def composite_display_name(raw: str) -> str:
+    """Shown name of the composite in ``abi_<raw>.png``.
+
+    Migration 3 in ``db.MIGRATIONS`` applies the same renames to rows indexed before them.
+    """
+    if raw in COMPOSITE_NAMES:
+        return COMPOSITE_NAMES[raw]
+    name = raw.replace("_", " ").strip()
+    if name.startswith(ABI_PREFIX) and name[len(ABI_PREFIX) :].strip():
+        name = name[len(ABI_PREFIX) :].strip()
+    return name
 
 
 def parse_l2_file(filename: str) -> ProductName | None:

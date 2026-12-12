@@ -47,13 +47,25 @@ def test_composite():
     p = parse_image_file("abi_ABI_False_Color.png")
     assert (p.kind, p.display_name, p.key, p.band) == (
         "composite",
-        "ABI False Color",
+        "False Color",
         "abi-false-color",
         None,
     )
+    s = parse_image_file("abi_ABI_Split_Window_Difference.png")
+    assert (s.display_name, s.key) == ("Split Window Difference", "abi-split-window-difference")
+    assert parse_image_file("abi_ABI.png").display_name == "ABI"
     t = parse_image_file("abi_Clean_Longwave_IR_(Transparent).png")
     assert t.display_name == "Clean Longwave IR (Transparent)"
     assert t.key == "clean-longwave-ir-transparent"
+
+
+def test_numeric_composites_named():
+    for filename, expected in [
+        ("abi_789.png", ("composite", "Shortwave IR + Water Vapor", "789", "")),
+        ("abi_7_13_15.png", ("composite", "Shortwave + Longwave IR", "7-13-15", "")),
+    ]:
+        p = parse_image_file(filename)
+        assert (p.kind, p.display_name, p.key, p.description) == expected
 
 
 def test_ignored_files():
@@ -122,6 +134,13 @@ REAL_COMPOSITES = [
     "abi_Shortwave_Window_Band.png",
     "abi_Upper-Level_Tropospheric_Water_Vapor.png",
 ]
+
+
+def test_composite_keys_come_from_raw_names():
+    # Display renames must never move a URL: the key is the slug of the raw SatDump name.
+    for f in REAL_COMPOSITES:
+        raw = f.removeprefix("abi_").removesuffix(".png")
+        assert parse_image_file(f).key == slugify(raw.replace("_", " "))
 
 
 def test_derived_keys_never_collide_with_imagery_keys():

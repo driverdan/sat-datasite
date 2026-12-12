@@ -99,7 +99,7 @@ def build_tree(base: Path) -> DataTree:
     """Build the reference fixture tree.
 
     GOES-19/Full Disk:
-      2026-12-11_10-00-20: band 13 (L), ABI False Color (RGBA), product.cbor
+      2026-12-11_10-00-20: band 13 (L), False Color (RGBA), product.cbor
       2026-12-11_10-10-20: band 2, band 7 + _1 duplicate, Clean Longwave IR (Transparent) (RGB)
       2026-12-11_10-20-20: band 13 truncated (corrupt)
       2026-12-11_10-30-20: band 14 symlinked to a file outside the data root

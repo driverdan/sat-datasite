@@ -86,6 +86,18 @@ MIGRATIONS: list[str] = [
     CREATE INDEX emwin_by_status ON emwin_images (status, next_attempt_at);
     CREATE INDEX emwin_by_source ON emwin_images (source, src_mtime_ns);
     """,
+    # 3: data only. Rename composites indexed before naming.composite_display_name existed:
+    # the two band-number presets get assigned names and a leading "ABI " is dropped.
+    # substr, not LIKE: SQLite's LIKE ignores case and the Python rule does not.
+    """
+    UPDATE products SET display_name = 'Shortwave IR + Water Vapor'
+        WHERE kind = 'composite' AND key = '789';
+    UPDATE products SET display_name = 'Shortwave + Longwave IR'
+        WHERE kind = 'composite' AND key = '7-13-15';
+    UPDATE products SET display_name = trim(substr(display_name, 5))
+        WHERE kind = 'composite' AND substr(display_name, 1, 4) = 'ABI '
+          AND trim(substr(display_name, 5)) <> '';
+    """,
 ]
 
 

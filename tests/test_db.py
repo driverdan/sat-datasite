@@ -3,6 +3,7 @@ import multiprocessing as mp
 import pytest
 
 from sat_datasite import db
+from sat_datasite.naming import parse_image_file
 from tests.dbseed import add_emwin, add_product, add_scan
 
 FD = ("GOES-19", "Full Disk")
@@ -37,12 +38,53 @@ def test_migration_2_upgrades_a_version_1_database(tmp_path):
     c.execute("INSERT INTO schema_version (version) VALUES (1)")
     scan = add_scan(c, *FD, "2026-12-11T00:00:00Z")
     add_product(c, scan, B13)
-    assert db.migrate(c) == 2
+    assert db.migrate(c) == len(db.MIGRATIONS)
     assert c.execute("SELECT COUNT(*) FROM products").fetchone()[0] == 1
     cols = {r[1] for r in c.execute("PRAGMA table_info(emwin_images)")}
     assert {"source", "product_id", "key", "issued_time", "seq", "dir_relpath"} <= cols
     assert not {"subject", "display_name"} & cols
-    assert [r[0] for r in c.execute("SELECT version FROM schema_version")] == [1, 2]
+    assert [r[0] for r in c.execute("SELECT version FROM schema_version")] == list(
+        range(1, len(db.MIGRATIONS) + 1)
+    )
+
+
+def test_migration_3_renames_composites(tmp_path):
+    c = db.connect(tmp_path / "i.db")
+    c.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+    for sql in db.MIGRATIONS[:2]:
+        for statement in db._split_sql(sql):
+            c.execute(statement)
+    c.executemany("INSERT INTO schema_version (version) VALUES (?)", [(1,), (2,)])
+    scan = add_scan(c, *FD, "2026-12-11T00:00:00Z")
+    # Names as ingest stored them before composite_display_name existed.
+    old_names = {
+        "abi_789.png": "789",
+        "abi_7_13_15.png": "7 13 15",
+        "abi_ABI_False_Color.png": "ABI False Color",
+        "abi_ABI_Split_Window_Difference.png": "ABI Split Window Difference",
+        "abi_abi_lowercase.png": "abi lowercase",
+        "abi_Cloud_Top_IR.png": "Cloud Top IR",
+    }
+    keys = {}
+    for filename, old in old_names.items():
+        pid = add_product(c, scan, filename)
+        c.execute("UPDATE products SET display_name = ? WHERE id = ?", (old, pid))
+        keys[filename] = c.execute("SELECT key FROM products WHERE id = ?", (pid,)).fetchone()[0]
+
+    assert db.migrate(c) == 3
+
+    rows = {
+        r["src_relpath"].rsplit("/", 1)[1]: (r["key"], r["display_name"])
+        for r in c.execute("SELECT src_relpath, key, display_name FROM products")
+    }
+    for filename in old_names:
+        assert rows[filename] == (keys[filename], parse_image_file(filename).display_name)
+    assert rows["abi_789.png"][1] == "Shortwave IR + Water Vapor"
+    assert rows["abi_7_13_15.png"][1] == "Shortwave + Longwave IR"
+    assert rows["abi_ABI_False_Color.png"][1] == "False Color"
+    assert rows["abi_abi_lowercase.png"][1] == "abi lowercase"
+    assert rows["abi_Cloud_Top_IR.png"][1] == "Cloud Top IR"
+    assert [r[0] for r in c.execute("SELECT version FROM schema_version")] == [1, 2, 3]
 
 
 def _migrate_in_child(path, barrier):
