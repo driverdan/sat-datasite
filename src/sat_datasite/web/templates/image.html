@@ -22,6 +22,7 @@
       <figcaption>
         {{ s.width }}×{{ s.height }}
         · <a href="{{ image_url(s, 'original') }}" class="full-res">full resolution (PNG)</a>
+        · <a href="{{ loop_ending_at_url(s) }}" class="loop-link">&#9654; loop ending here</a>
       </figcaption>
       <div class="pager">
         {% if older %}<a rel="prev" class="older" href="{{ image_page_url(older) }}">← older ({{ utc_label(older.start_time) }})</a>{% else %}<span class="muted">no older {{ s.display_name }} image</span>{% endif %}

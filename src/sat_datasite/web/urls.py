@@ -3,7 +3,10 @@
     /{sat}/{sector}/                         sector product index
     /{sat}/{sector}/{key}/                   one product's history
     /{sat}/{sector}/{key}/{ts}/              one product at one time
+    /{sat}/{sector}/{key}/loop/              loop of the product's last N images
+                                             (?end={ts} anchors it, ?frames=N sizes it)
     /img/{sat}/{sector}/{key}/{ts}/{file}    derivative or original image
+    /api/{sat}/{sector}/products/{key}/loop  loop frames as JSON (same parameters)
 
 EMWIN images and LRIT charts (no satellite or sector; ``{id}`` is the image ID, which
 carries the sequence number for EMWIN, e.g. ``20261120T211529Z-002141``):
@@ -11,13 +14,24 @@ carries the sequence number for EMWIN, e.g. ``20261120T211529Z-002141``):
     /emwin/                                  catalog by subject
     /emwin/{key}/                            one product's history
     /emwin/{key}/{id}/                       one image
+    /emwin/{key}/loop/                       loop (?end={id}, ?frames=N)
     /img/emwin/{key}/{id}/{file}             derivative or original (.gif/.jpg/.png)
+    /api/emwin/products/{key}/loop           loop frames as JSON
+
+Static assets are ``/static/{name}?v={hash}``: the hash of the file's contents, so a deploy that
+changes a file changes its URL and browsers never keep a stale copy.
+
+``loop`` sits where a timestamp or image ID would; neither can ever be ``loop``, so the loop
+routes only need registering before the image page routes.
 """
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Mapping
+from functools import cache
+from pathlib import Path
 from urllib.parse import quote, urlencode
 
 from ..naming import emwin_image_id, ts_slug
@@ -25,6 +39,16 @@ from ..naming import emwin_image_id, ts_slug
 VARIANT_FILE_RE = re.compile(r"^(thumb|display)\.(\d+)\.webp$")
 ORIGINAL_FILE_RE = re.compile(r"^original\.(\d+)\.png$")
 EMWIN_ORIGINAL_FILE_RE = re.compile(r"^original\.(\d+)\.(gif|jpg|png)$")
+
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+
+@cache
+def static_url(name: str) -> str:
+    """URL of a file under ``static/``, versioned by its contents (computed once per process)."""
+    digest = hashlib.sha256((STATIC_DIR / name).read_bytes()).hexdigest()[:12]
+    return f"/static/{quote(name)}?v={digest}"
 
 
 def _query(params: Mapping) -> str:
@@ -65,6 +89,33 @@ def image_urls(row: Mapping) -> dict[str, str]:
     return {v: image_url(row, v) for v in ("thumb", "display", "original")}
 
 
+# ---------------------------------------------------------------- loops
+
+LOOP_DEFAULT_FRAMES = 24
+
+
+def _loop_query(end: str | None, frames: int | None) -> str:
+    """Query string of a loop URL; the default frame count and a missing end are left out."""
+    return _query({"end": end, "frames": None if frames == LOOP_DEFAULT_FRAMES else frames})
+
+
+def loop_url(row: Mapping, end: str | None = None, frames: int | None = None) -> str:
+    """Loop page of the row's product; ``end`` is a scan time slug (``20261211T100020Z``)."""
+    return product_url(row) + "loop/" + _loop_query(end, frames)
+
+
+def loop_api_url(row: Mapping, end: str | None = None, frames: int | None = None) -> str:
+    return (
+        f"/api/{row['sat_slug']}/{row['sector_slug']}/products/{quote(row['key'])}/loop"
+        + _loop_query(end, frames)
+    )
+
+
+def loop_ending_at_url(row: Mapping) -> str:
+    """Loop of a product row's product, ending at that row's image."""
+    return loop_url(row, end=ts_slug(row["start_time"]))
+
+
 # ---------------------------------------------------------------- EMWIN
 
 
@@ -95,3 +146,17 @@ def emwin_image_url(row: Mapping, variant: str) -> str:
 
 def emwin_image_urls(row: Mapping) -> dict[str, str]:
     return {v: emwin_image_url(row, v) for v in ("thumb", "display", "original")}
+
+
+def emwin_loop_url(row: Mapping, end: str | None = None, frames: int | None = None) -> str:
+    """Loop page of an EMWIN product; ``end`` is an image ID (``20261120T211529Z-002141``)."""
+    return f"/emwin/{quote(row['key'])}/loop/" + _loop_query(end, frames)
+
+
+def emwin_loop_api_url(row: Mapping, end: str | None = None, frames: int | None = None) -> str:
+    return f"/api/emwin/products/{quote(row['key'])}/loop" + _loop_query(end, frames)
+
+
+def emwin_loop_ending_at_url(row: Mapping) -> str:
+    """Loop of an EMWIN row's product, ending at that row's image."""
+    return emwin_loop_url(row, end=emwin_image_id(row["issued_time"], row["seq"]))

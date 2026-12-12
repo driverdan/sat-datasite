@@ -297,3 +297,64 @@ def test_emwin_last_received_any_status_but_not_lrit(conn):
     add_emwin(conn, "RADALLAK", T, "002141", status="pending", mtime_ns=5_000_000_000)
     add_emwin(conn, "RADALLAK", T, "002138", mtime_ns=4_000_000_000)
     assert db.emwin_last_received(conn) == 5_000_000_000
+
+
+# ------------------------------------------------------------------ loops (add-image-loops 1.x)
+
+
+def _b13_series(conn, n, *, start_hour=0):
+    """``n`` visible band-13 images 30 min apart, plus a false color in each scan."""
+    times = []
+    for i in range(n):
+        minutes = start_hour * 60 + 30 * i
+        t = f"2026-12-{10 + minutes // 1440:02d}T{minutes // 60 % 24:02d}:{minutes % 60:02d}:20Z"
+        scan = add_scan(conn, *FD, t)
+        add_product(conn, scan, B13)
+        add_product(conn, scan, FC)
+        times.append(t)
+    return times
+
+
+def test_loop_frames_newest_n(conn):
+    times = _b13_series(conn, 30)
+    rows = db.loop_frames(conn, *FD, "band-13", limit=24)
+    assert [r["start_time"] for r in rows] == times[::-1][:24]
+    assert {r["key"] for r in rows} == {"band-13"}  # other products in the scans excluded
+
+
+def test_loop_frames_bounded_by_end(conn):
+    times = _b13_series(conn, 30)
+    end = times[-10]
+    rows = db.loop_frames(conn, *FD, "band-13", end=end, limit=24)
+    assert rows[0]["start_time"] == end
+    assert [r["start_time"] for r in rows] == times[:-9][::-1][:24]
+
+
+def test_loop_frames_visible_only_and_short(conn):
+    times = _b13_series(conn, 5)
+    for status, t in (("pending", "2026-12-11T00:00:20Z"), ("error", "2026-12-11T01:00:20Z")):
+        add_product(conn, add_scan(conn, *FD, t), B13, status=status)
+    rows = db.loop_frames(conn, *FD, "band-13", limit=24)
+    assert [r["start_time"] for r in rows] == times[::-1]
+    assert db.loop_frames(conn, *M1, "band-13", limit=24) == []
+
+
+def test_emwin_loop_frames_same_time_pair(conn):
+    add_emwin(conn, "RADALLAK", "2026-11-20T20:00:00Z", "001000")
+    add_emwin(conn, "RADALLAK", T, "002138")
+    add_emwin(conn, "RADALLAK", T, "002141")
+    add_emwin(conn, "RADALLAK", "2026-11-20T22:00:00Z", "002300", status="error")
+    live = db.emwin_loop_frames(conn, "radallak", limit=24)
+    assert [r["seq"] for r in live] == ["002141", "002138", "001000"]
+    anchored = db.emwin_loop_frames(conn, "radallak", end=(T, "002138"), limit=24)
+    assert [r["seq"] for r in anchored] == ["002138", "001000"]
+    assert [r["seq"] for r in db.emwin_loop_frames(conn, "radallak", limit=2)] == [
+        "002141", "002138",
+    ]
+
+
+def test_emwin_loop_frames_lrit(conn):
+    for t in ("2026-11-20T00:00:00Z", "2026-11-20T06:00:00Z", "2026-11-20T12:00:00Z"):
+        add_emwin(conn, "pac24_latestBW", t, "", source="lrit")
+    rows = db.emwin_loop_frames(conn, "lrit-pac24", end=("2026-11-20T06:00:00Z", ""), limit=24)
+    assert [r["issued_time"] for r in rows] == ["2026-11-20T06:00:00Z", "2026-11-20T00:00:00Z"]

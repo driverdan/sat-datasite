@@ -14,6 +14,7 @@
     <figcaption>
       {{ e.width }}×{{ e.height }}
       · <a href="{{ emwin_image_url(e, 'original') }}" class="full-res">full resolution ({{ original_ext }})</a>
+      · <a href="{{ emwin_loop_ending_at_url(e) }}" class="loop-link">&#9654; loop ending here</a>
     </figcaption>
     <div class="pager">
       {% if older %}<a rel="prev" class="older" href="{{ emwin_image_page_url(older) }}">← older ({{ utc_label(older.issued_time) }})</a>{% else %}<span class="muted">no older {{ e.name }} image</span>{% endif %}

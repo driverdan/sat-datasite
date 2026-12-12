@@ -24,6 +24,7 @@ openspec validate <change> --strict       # validate planning artifacts
 | `src/sat_datasite/db.py` | Connection helper, append-only `MIGRATIONS`, and all read queries. |
 | `src/sat_datasite/status.py` | SatDump `/api` client (2 s timeout, 5 s cache) and per-sector freshness. |
 | `src/sat_datasite/web/` | FastAPI app factory `create_app(settings, status_client=, clock=)`, `urls.py` URL builders, Jinja templates, vendored `htmx.min.js` (2.0.4) and L2 color tables (`static/lut/`). |
+| `src/sat_datasite/web/static/loop.js` | The loop player, plain JS with no build step. It reads the frames the server embeds in `#loop-data`, stacks the decoded `<img>` elements and toggles which is shown: swapping one `<img>`'s `src` drops frames on 2048² images. Loop pages (`…/{key}/loop/`) **must be registered before** the `{ts}` and `{image_id}` page routes, which would otherwise take `loop` as a time or ID and 404. No automated JS tests; check the player in Firefox. |
 | `tests/conftest.py` | `build_tree()` builds a fake SatDump tree with every edge case (see below), plus `make_settings()`. |
 | `openspec/` | Specs and change history. Requirements live in `openspec/changes/*/specs/` until archived to `openspec/specs/`. |
 
@@ -36,6 +37,7 @@ openspec validate <change> --strict       # validate planning artifacts
 - **Migrations are append-only.** Add a new entry to `db.MIGRATIONS`; never edit an applied one. Both processes run `migrate()` concurrently under `BEGIN IMMEDIATE`.
 - **Removals go through the delete guard** in `Ingestor.update_index`. It works per walk root (`IMAGES/`, `L2/`; a row's root is the first segment of its scan's `dir_relpath`). Never delete index rows for a root, satellite or sector whose directory wasn't listed successfully in the current pass.
   - EMWIN rows are guarded per directory (`emwin_images.dir_relpath`: each `EMWIN/<folder>`, and `IMAGES` for LRIT charts). Both the listing check and the bulk-removal fraction apply to each directory on its own, separately from imagery. An empty-but-listed `IMAGES/` is caught only by that fraction.
+- **Link static assets only through `urls.static_url()`** (`/static/{name}?v={content hash}`). A bare `/static/...` URL lets browsers keep the old file after a deploy.
 - **Serve files only via DB-stored relpaths and a `realpath` containment check**, as the `/img/` route does. Never build a filesystem path from URL text.
 
 ## SatDump data facts (verified against real output)

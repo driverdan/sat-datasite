@@ -14,7 +14,7 @@ These are already in the SatDump output. Each is a candidate for its own change.
   - Still open: the color scale has no units, because SatDump's output carries no calibration. Labels need NOAA's HRIT L2 quantization tables.
 - [x] **EMWIN images:** about 30k GIF/JPG/PNG files (NWS radar and charts; GOES, Himawari and Meteosat imagery). Done in the OpenSpec change `add-emwin-images`, with the LRIT charts in `IMAGES/*.lrit.gif` included: an `/emwin/` section grouped by subject, with per-product history and image pages.
   - [ ] Cross-source dedupe: `CSA001US` (EMWIN) and `CAR_latest` (LRIT) are the same Caribbean surface analysis, shown as two products.
-  - [ ] Radar: a switcher between the 15 regional radar products, and animation/loops of recent frames.
+  - [ ] Radar: a switcher between the 15 regional radar products. (Loops of recent frames are done; see `add-image-loops`.)
 - [ ] **Admin messages:** NOAA channel notices. Seen during the data survey but not yet considered as a feature.
 
 ## Operations
@@ -31,11 +31,13 @@ The scope so far is LAN first, public later.
 - [ ] Authentication or read-only hardening.
 - [ ] Rate limiting.
 - [ ] CDN or static offload. Full-resolution originals are up to 42 MB each.
+  - Loops load every frame's display image: a 48-frame Full Disk ABI False Color loop is about 20 MB on first view. A size between thumbnail and display would cut this.
 - [ ] Possibly a separate host for the public site.
 
 ## Viewer features left out of v1
 
-- [ ] Animations and loops.
+- [x] Animations and loops. Done in the OpenSpec change `add-image-loops`: `/{sat}/{sector}/{key}/loop/` and `/emwin/{key}/loop/` play a product's last N frames (live or anchored with `?end=`) in a browser player.
+  - Still open: time-period windows, rock mode, and the loop controls sitting below the fold on smaller screens (the stage uses the image page's 85vh cap).
 - [ ] Zoomable tiles or deep zoom.
 - [ ] Map projections and overlays. These need `product.cbor` (calibration and projection), which v1 doesn't parse.
 - [ ] Real-time push (WebSockets or SSE) instead of periodic refresh.

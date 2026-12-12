@@ -42,7 +42,9 @@ ROUTE_EXAMPLES = {
     "GET /{sat}/{sector}/": "/goes-19/full-disk/",
     "GET /{sat}/{sector}/{key}/": "/goes-19/full-disk/tpw/?date=2026-12-11&page=1",
     "GET /{sat}/{sector}/{key}/{ts}/": "/goes-19/full-disk/band-13/20261211T100020Z/",
+    "GET /{sat}/{sector}/{key}/loop/": "/goes-19/full-disk/band-13/loop/?frames=12",
     "GET /emwin/": "/emwin/",
+    "GET /emwin/{key}/loop/": "/emwin/radallak/loop/?end=20261120T211529Z-002141&frames=48",
     "GET /emwin/{key}/": "/emwin/radallak/?date=2026-11-20&page=1",
     "GET /emwin/{key}/{id}/": "/emwin/radallak/20261120T211529Z-002141/",
     "GET /api/emwin/products": "/api/emwin/products",
@@ -50,6 +52,10 @@ ROUTE_EXAMPLES = {
     "GET /api/latest": "/api/latest",
     "GET /api/{sat}/{sector}/products": "/api/goes-19/full-disk/products",
     "GET /api/{sat}/{sector}/products/{key}": "/api/goes-19/full-disk/products/tpw?date=2026-12-11",
+    "GET /api/{sat}/{sector}/products/{key}/loop": (
+        "/api/goes-19/full-disk/products/band-13/loop?frames=12&end=20261211T100020Z"
+    ),
+    "GET /api/emwin/products/{key}/loop": "/api/emwin/products/radallak/loop?frames=48",
     "GET /api/{sat}/{sector}/times/{ts}": "/api/goes-19/full-disk/times/20261211T100020Z",
     "GET /api/status": "/api/status",
     "GET /partials/overview": "/partials/overview",

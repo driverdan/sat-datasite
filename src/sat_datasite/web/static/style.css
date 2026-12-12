@@ -52,3 +52,20 @@ h2 { font-size: 1rem; margin: 0; }
 .products .other-time { font-size: .8rem; color: var(--warn); margin-left: .35rem; }
 .color-scale { display: flex; align-items: center; gap: .5rem; margin-top: .5rem; }
 .color-scale img { flex: 1; height: 14px; min-width: 0; image-rendering: pixelated; border-radius: 2px; }
+
+/* Loop player (add-image-loops). Frames are stacked; only .shown is visible. */
+.loop-link { white-space: nowrap; }
+.loop-mode { font-size: .8rem; font-weight: 400; color: var(--muted); border: 1px solid var(--border); border-radius: 3px; padding: 0 .4rem; vertical-align: middle; }
+.loop-mode.live { color: var(--ok); border-color: var(--ok); }
+.loop-player { outline: none; }
+.loop-player:focus-visible { box-shadow: 0 0 0 2px var(--accent); border-radius: 6px; }
+.loop-stage { position: relative; width: 100%; max-height: 85vh; background: #000; border-radius: 6px; overflow: hidden; }
+.loop-stage img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; opacity: 0; }
+.loop-stage img.loop-fallback, .loop-stage img.shown { opacity: 1; }
+.loop-frame { margin: .5rem 0; display: flex; gap: 1rem; align-items: baseline; }
+.loop-loading { display: flex; gap: .75rem; align-items: center; margin: .5rem 0; }
+.loop-controls { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; margin: .5rem 0; }
+.loop-loading[hidden], .loop-controls[hidden] { display: none; }
+.loop-controls button, .loop-controls select { background: var(--panel); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: .3rem .6rem; min-width: 2.4rem; }
+.loop-controls button:disabled, .loop-controls input:disabled { opacity: .4; }
+.loop-scrub { flex: 1 1 12rem; accent-color: var(--accent); }

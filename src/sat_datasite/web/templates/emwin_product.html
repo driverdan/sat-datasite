@@ -3,6 +3,7 @@
 {% block content %}
   <nav class="crumbs"><a href="/emwin/">EMWIN</a> › {{ product.subject }}</nav>
   <h1>{{ product.name }}</h1>
+  <p><a class="loop-link" href="{{ emwin_loop_url(product) }}">&#9654; Live loop</a></p>
   <form class="filters" method="get">
     <label>Date (UTC) <input type="date" name="date" value="{{ date }}"></label>
     <button type="submit">Filter</button>

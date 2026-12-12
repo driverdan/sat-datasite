@@ -50,19 +50,23 @@ EMWIN images and the LRIT charts have their own section under `/emwin/`, with no
 | `GET /{sat}/{sector}/` | Every product of the sector, grouped as Composites, Derived and Bands, each with its newest image. |
 | `GET /{sat}/{sector}/{key}/` | One product's history, newest first. Query: `date=YYYY-MM-DD`, `page=N`. |
 | `GET /{sat}/{sector}/{key}/{ts}/` | One product at one time, with older and newer links for that product, a switcher to every other product at its nearest time, and a color scale for derived products. |
+| `GET /{sat}/{sector}/{key}/loop/` | Animated loop of the product's last N images, played in the browser. Live (follows new images) unless `end={ts}` anchors it at that image. Query: `frames=1..48` (default 24; the page offers 12, 24 and 48). |
 | `GET /img/{sat}/{sector}/{key}/{ts}/{thumb,display}.{version}.webp` | Derivative image, cached for a year (`immutable`). An out-of-date version redirects (302) to the current one. Derived (L2) products are colorized. |
 | `GET /img/{sat}/{sector}/{key}/{ts}/original.{version}.png` | Original PNG, byte-identical (grayscale for derived products). Cached for one day. |
 | `GET /emwin/` | EMWIN and LRIT products grouped by subject (Radar, Satellite, Surface analysis, Marine, …), each with its newest image. |
 | `GET /emwin/{key}/` | One EMWIN product's history, newest first. Query: `date=YYYY-MM-DD`, `page=N`. |
 | `GET /emwin/{key}/{id}/` | One EMWIN image with its issue time and older and newer links. |
+| `GET /emwin/{key}/loop/` | Animated loop of an EMWIN product, as for imagery. Query: `frames=1..48`, `end={id}`. |
 | `GET /img/emwin/{key}/{id}/{thumb,display}.{version}.webp` | EMWIN derivative image; caching and redirects as for imagery. |
 | `GET /img/emwin/{key}/{id}/original.{version}.{gif,jpg,png}` | Original EMWIN or LRIT file, byte-identical, with its own extension. Cached for one day. |
 | `GET /api/latest` | JSON: latest default-product image per satellite/sector. |
 | `GET /api/{sat}/{sector}/products` | JSON: the sector's products, each with its newest image. |
 | `GET /api/{sat}/{sector}/products/{key}` | JSON: one product's images, paginated. Same query parameters as the history page. |
+| `GET /api/{sat}/{sector}/products/{key}/loop` | JSON: the product's last N images, oldest first, as loop frames (`id`, `time`, `label`, `page_url`, `width`, `height`, `thumb`, `display`). Query: `frames=1..48` (default 24), `end={ts}` to end at that image. |
 | `GET /api/{sat}/{sector}/times/{ts}` | JSON: every product at one scan time, from both `IMAGES/` and `L2/`, with thumbnail, display and original URLs. |
 | `GET /api/emwin/products` | JSON: EMWIN products with subject, display name and newest image. |
 | `GET /api/emwin/products/{key}` | JSON: one EMWIN product's images, paginated. Same query parameters as its history page. |
+| `GET /api/emwin/products/{key}/loop` | JSON: loop frames of one EMWIN product, in the same shape. Query: `frames=1..48`, `end={id}`. |
 | `GET /api/status` | JSON: receiver lock state, SNR, BER, and last-received time and stale flag per satellite/sector. |
 | `GET /partials/overview`, `GET /partials/status` | HTML fragments used for auto-refresh. |
 | `GET /healthz` | `200` when the index database can be read, otherwise `503`. |

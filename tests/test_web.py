@@ -338,8 +338,9 @@ def test_switcher_goes_to_nearest_time(client):
 def test_color_scale_for_derived_only(client):
     r = client.get("/goes-19/full-disk/tpw/20261211T100020Z/")
     assert r.status_code == 200
-    assert 'src="/static/lut/tpw.png"' in r.text
-    assert client.get("/static/lut/tpw.png").status_code == 200
+    assert f'src="{urls.static_url("lut/tpw.png")}"' in r.text
+    assert urls.static_url("lut/tpw.png").startswith("/static/lut/tpw.png?v=")
+    assert client.get(urls.static_url("lut/tpw.png")).status_code == 200
     xyz = client.get("/goes-19/full-disk/xyz/20261211T104020Z/")
     assert xyz.status_code == 200 and "color-scale" not in xyz.text  # no LUT for XYZ
 
@@ -630,3 +631,253 @@ def test_emwin_api_shapes(client, monkeypatch):
     assert [i["id"] for i in r["items"]] == ["20261120T211529Z-002138"]
     assert r["has_more"] is False
     assert client.get("/api/emwin/products/nosuch").status_code == 404
+
+
+# ------------------------------------------------------------------ loops (add-image-loops)
+
+from tests.dbseed import add_emwin, add_product, add_scan  # noqa: E402
+
+B13 = "G19_13_20261211T000000Z.png"
+FC = "abi_ABI_False_Color.png"
+
+
+def b13_time(i: int) -> str:
+    """Scan time of the i-th seeded band-13 image (30 min apart from 2026-12-10 00:00:20Z)."""
+    minutes = 30 * i
+    return f"2026-12-{10 + minutes // 1440:02d}T{minutes // 60 % 24:02d}:{minutes % 60:02d}:20Z"
+
+
+@pytest.fixture
+def seeded_client(tmp_path, tree):
+    """A client over a seeded index: 30 visible band-13 images (plus False Color in each scan)."""
+    settings = make_settings(tmp_path, tree.root)
+    conn = db.connect(settings.db_path)
+    db.migrate(conn)
+    for i in range(30):
+        scan = add_scan(conn, "GOES-19", "Full Disk", b13_time(i))
+        add_product(conn, scan, B13)
+        add_product(conn, scan, FC)
+    conn.commit()
+    conn.close()
+    with TestClient(create_app(settings, status_client=FakeStatus(), clock=lambda: NOW)) as c:
+        c.settings = settings
+        yield c
+
+
+def slug(iso: str) -> str:
+    return iso.replace("-", "").replace(":", "")
+
+
+def test_loop_api_same_frame_shape(client):
+    goes = client.get("/api/goes-19/full-disk/products/band-13/loop").json()
+    emwin = client.get("/api/emwin/products/radallak/loop").json()
+    assert goes["product"] == {"key": "band-13", "name": "Band 13"}
+    assert emwin["product"]["key"] == "radallak"
+    keys = {"id", "time", "label", "page_url", "width", "height", "thumb", "display"}
+    assert {frozenset(f) for f in goes["frames"] + emwin["frames"]} == {frozenset(keys)}
+    f = goes["frames"][0]
+    assert f["id"] == "20261211T100020Z" and f["label"] == "2026-12-11 10:00:20 UTC"
+    assert f["page_url"] == "/goes-19/full-disk/band-13/20261211T100020Z/"
+    assert client.get(f["display"]).status_code == 200
+
+
+def test_loop_api_emwin_same_time_pair(client):
+    live = client.get("/api/emwin/products/radallak/loop").json()["frames"]
+    assert [f["id"] for f in live] == [
+        "20261120T211529Z-002138", "20261120T211529Z-002141", "20261120T220000Z-002300",
+    ]
+    anchored = client.get(
+        "/api/emwin/products/radallak/loop?end=20261120T211529Z-002141"
+    ).json()["frames"]
+    assert [f["id"] for f in anchored] == ["20261120T211529Z-002138", "20261120T211529Z-002141"]
+
+
+@pytest.mark.parametrize(
+    "path,status",
+    [
+        ("/api/goes-19/full-disk/products/band-13/loop?frames=0", 422),
+        ("/api/goes-19/full-disk/products/band-13/loop?frames=49", 422),
+        ("/api/emwin/products/radallak/loop?frames=49", 422),
+        ("/api/goes-19/full-disk/products/band-13/loop?frames=abc", 422),
+        ("/api/goes-19/full-disk/products/band-13/loop?frames=", 422),
+        ("/api/goes-19/full-disk/products/nope/loop", 404),
+        ("/api/goes-19/nowhere/products/band-13/loop", 404),
+        ("/api/emwin/products/nope/loop", 404),
+        ("/api/goes-19/full-disk/products/band-13/loop?end=yesterday", 404),
+        ("/api/goes-19/full-disk/products/band-13/loop?end=20261211T102020Z", 404),  # error row
+        ("/api/emwin/products/radallak/loop?end=yesterday", 404),
+        ("/api/emwin/products/radallak/loop?end=20261120T211529Z-999999", 404),
+    ],
+)
+def test_loop_api_errors(client, path, status):
+    assert client.get(path).status_code == status
+
+
+def test_loop_api_newest_n_oldest_first(seeded_client):
+    frames = seeded_client.get("/api/goes-19/full-disk/products/band-13/loop?frames=12").json()[
+        "frames"
+    ]
+    assert [f["time"] for f in frames] == [b13_time(i) for i in range(18, 30)]
+    default = seeded_client.get("/api/goes-19/full-disk/products/band-13/loop").json()["frames"]
+    assert len(default) == 24
+
+
+def test_loop_api_anchored(seeded_client):
+    end = b13_time(25)  # the 5th newest
+    frames = seeded_client.get(
+        f"/api/goes-19/full-disk/products/band-13/loop?end={slug(end)}&frames=12"
+    ).json()["frames"]
+    assert frames[-1]["time"] == end
+    assert [f["time"] for f in frames] == [b13_time(i) for i in range(14, 26)]
+
+
+def loop_data(html: str) -> dict:
+    import json
+
+    m = re.search(r'<script type="application/json" id="loop-data">(.*?)</script>', html, re.S)
+    assert m, "no loop-data block"
+    return json.loads(m.group(1))
+
+
+@pytest.mark.parametrize(
+    "page,api",
+    [
+        ("/goes-19/full-disk/band-13/loop/", "/api/goes-19/full-disk/products/band-13/loop"),
+        ("/emwin/radallak/loop/", "/api/emwin/products/radallak/loop"),
+        ("/emwin/radallak/loop/?end=20261120T211529Z-002141&frames=12",
+         "/api/emwin/products/radallak/loop?end=20261120T211529Z-002141&frames=12"),
+    ],
+)
+def test_loop_page_embeds_api_frames(client, page, api):
+    r = client.get(page)
+    assert r.status_code == 200
+    data = loop_data(r.text)
+    assert data["frames"] == client.get(api).json()["frames"]
+    assert data["live"] is ("end=" not in page)
+    if data["live"]:
+        assert data["poll_url"] == api
+    else:
+        assert data["poll_url"] is None
+
+
+@pytest.mark.parametrize(
+    "path,status",
+    [
+        ("/goes-19/full-disk/nope/loop/", 404),
+        ("/emwin/nope/loop/", 404),
+        ("/goes-19/full-disk/band-13/loop/?frames=500", 422),
+        ("/emwin/radallak/loop/?frames=0", 422),
+        ("/goes-19/full-disk/band-13/loop/?end=yesterday", 404),
+        ("/emwin/radallak/loop/?end=yesterday", 404),
+    ],
+)
+def test_loop_page_errors(client, path, status):
+    assert client.get(path).status_code == status
+
+
+def test_loop_page_is_not_an_image_page(client):
+    r = client.get("/goes-19/full-disk/band-13/loop/")
+    assert "Band 13 loop" in r.text
+    assert "loop-player" in r.text and "switcher" not in r.text
+
+
+def test_loop_page_no_js_fallback_live(client):
+    html = client.get("/emwin/radallak/loop/").text
+    newest = client.get("/api/emwin/products/radallak/loop").json()["frames"][-1]
+    assert f'<img class="loop-fallback" src="{newest["display"]}"' in html
+    assert f'<a class="loop-time" href="{newest["page_url"]}">{newest["label"]}</a>' in html
+    assert 'href="/emwin/radallak/">' in html
+    assert re.search(
+        r'<span class="loop-count">3</span> frames\s*· <time class="loop-first"[^>]*>'
+        r"2026-11-20 21:15:29 UTC</time>\s*to <time class=\"loop-last\"[^>]*>"
+        r"2026-11-20 22:00:00 UTC</time>",
+        html,
+    )
+    assert '<span class="loop-mode live">live</span>' in html
+
+
+def test_loop_page_no_js_fallback_anchored(client):
+    html = client.get("/goes-19/full-disk/band-13/loop/?end=20261211T100020Z").text
+    assert re.search(r'ending <time class="loop-end" datetime="2026-12-11T10:00:20Z">'
+                     r"2026-12-11 10:00:20 UTC</time>", html)
+    assert "loop-mode live" not in html
+    assert 'href="/goes-19/full-disk/band-13/">' in html
+    assert f'<script src="{urls.static_url("loop.js")}" defer></script>' in html
+
+
+def _picker(html: str) -> str:
+    return re.search(r'<form class="filters loop-picker".*?</form>', html, re.S).group(0)
+
+
+def test_loop_picker(seeded_client):
+    base = "/goes-19/full-disk/band-13/loop/"
+    picker = _picker(seeded_client.get(base + "?frames=48").text)
+    assert re.findall(r'<option value="(\d+)"', picker) == ["12", "24", "48"]
+    assert '<option value="48" selected>' in picker
+    assert '<button type="submit">' in picker and 'name="end"' not in picker
+    picker = _picker(seeded_client.get(base + "?frames=30").text)
+    assert re.findall(r'<option value="(\d+)"', picker) == ["12", "24", "30", "48"]
+    assert '<option value="30" selected>' in picker
+    end = slug(b13_time(20))
+    picker = _picker(seeded_client.get(f"{base}?end={end}").text)
+    assert f'<input type="hidden" name="end" value="{end}">' in picker
+    r = seeded_client.get(base + "?frames=12")
+    assert r.status_code == 200 and len(loop_data(r.text)["frames"]) == 12
+
+
+def test_loop_json_block_is_escaped(seeded_client):
+    conn = db.connect(seeded_client.settings.db_path)
+    conn.execute(
+        "UPDATE products SET display_name = ? WHERE key = 'band-13'", ("B13 </script><b>x",)
+    )
+    conn.commit()
+    conn.close()
+    html = seeded_client.get("/goes-19/full-disk/band-13/loop/").text
+    data = loop_data(html)
+    assert data["product"]["name"] == "B13 </script><b>x"
+    assert len(data["frames"]) == 24
+    assert "</script><b>" not in html
+
+
+@pytest.mark.parametrize(
+    "page,link",
+    [
+        ("/goes-19/full-disk/tpw/", "/goes-19/full-disk/tpw/loop/"),
+        ("/emwin/radallak/", "/emwin/radallak/loop/"),
+        ("/emwin/radallak/20261120T211529Z-002141/",
+         "/emwin/radallak/loop/?end=20261120T211529Z-002141"),
+        ("/emwin/lrit-pac24/20261120T120000Z/", "/emwin/lrit-pac24/loop/?end=20261120T120000Z"),
+        ("/goes-19/full-disk/band-13/20261211T100020Z/",
+         "/goes-19/full-disk/band-13/loop/?end=20261211T100020Z"),
+    ],
+)
+def test_links_into_loops(client, page, link):
+    html = client.get(page).text
+    assert f'class="loop-link" href="{link}"' in html or f'href="{link}" class="loop-link"' in html
+    assert client.get(link).status_code == 200
+
+
+def test_static_assets_are_versioned(seeded_client):
+    """Pages link /static/ files with a content hash, so a deploy can't leave a stale cached copy."""
+    html = seeded_client.get("/goes-19/full-disk/band-13/loop/").text
+    for name in ("style.css", "htmx.min.js", "loop.js"):
+        assert f'"{urls.static_url(name)}"' in html
+        assert seeded_client.get(urls.static_url(name)).status_code == 200
+    assert '"/static/style.css"' not in html
+
+
+def test_loop_lrit_anchored_oldest_first(tmp_path, tree):
+    """LRIT charts (seq '') loop in time order, bounded by the anchor, on the API and the page."""
+    settings = make_settings(tmp_path, tree.root)
+    conn = db.connect(settings.db_path)
+    db.migrate(conn)
+    for t in ("2026-11-20T00:00:00Z", "2026-11-20T06:00:00Z", "2026-11-20T12:00:00Z"):
+        add_emwin(conn, "pac24_latestBW", t, "", source="lrit")
+    conn.commit()
+    conn.close()
+    with TestClient(create_app(settings, status_client=FakeStatus(), clock=lambda: NOW)) as c:
+        api = c.get("/api/emwin/products/lrit-pac24/loop?end=20261120T060000Z").json()
+        assert [f["id"] for f in api["frames"]] == ["20261120T000000Z", "20261120T060000Z"]
+        page = c.get("/emwin/lrit-pac24/loop/?end=20261120T060000Z")
+        assert page.status_code == 200
+        assert loop_data(page.text)["frames"] == api["frames"]

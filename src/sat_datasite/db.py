@@ -326,6 +326,35 @@ def list_product_images(
     ).fetchall()
 
 
+def loop_frames(
+    conn: sqlite3.Connection,
+    satellite: str,
+    sector: str,
+    key: str,
+    *,
+    end: str | None = None,
+    limit: int,
+) -> list[sqlite3.Row]:
+    """The newest ``limit`` visible images of one product at or before ``end``, newest first.
+
+    ``end`` is an ISO scan time; ``None`` means no bound (a live loop).
+    """
+    where = ["s.satellite = ?", "s.sector = ?", "p.key = ?", VISIBLE]
+    params: list = [satellite, sector, key]
+    if end is not None:
+        where.append("s.start_time <= ?")
+        params.append(end)
+    return conn.execute(
+        f"""
+        SELECT {SCAN_COLUMNS}, {PRODUCT_COLUMNS}
+        FROM products p JOIN scans s ON s.id = p.scan_id
+        WHERE {' AND '.join(where)}
+        ORDER BY s.start_time DESC, p.id LIMIT ?
+        """,
+        [*params, limit],
+    ).fetchall()
+
+
 def neighbor_image(
     conn: sqlite3.Connection,
     satellite: str,
@@ -512,6 +541,32 @@ def list_emwin_images(
         ORDER BY e.issued_time DESC, e.seq DESC LIMIT ? OFFSET ?
         """,
         [*params, limit, offset],
+    ).fetchall()
+
+
+def emwin_loop_frames(
+    conn: sqlite3.Connection,
+    key: str,
+    *,
+    end: tuple[str, str] | None = None,
+    limit: int,
+) -> list[sqlite3.Row]:
+    """The newest ``limit`` visible images of an EMWIN product at or before ``end``, newest first.
+
+    ``end`` is ``(issued_iso, seq)``; ``None`` means no bound (a live loop).
+    """
+    where = ["e.key = ?", EMWIN_VISIBLE]
+    params: list = [key]
+    if end is not None:
+        where.append("(e.issued_time, e.seq) <= (?, ?)")
+        params.extend(end)
+    return conn.execute(
+        f"""
+        SELECT {EMWIN_COLUMNS} FROM emwin_images e
+        WHERE {' AND '.join(where)}
+        ORDER BY e.issued_time DESC, e.seq DESC LIMIT ?
+        """,
+        [*params, limit],
     ).fetchall()
 
 

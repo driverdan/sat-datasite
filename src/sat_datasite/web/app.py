@@ -27,6 +27,7 @@ from ..naming import (
     parse_emwin_image_id,
     parse_iso,
     ts_from_slug,
+    ts_slug,
 )
 from ..status import FreshnessCache, StatusClient
 from . import urls
@@ -35,6 +36,8 @@ log = logging.getLogger("sat_datasite.web")
 
 HERE = Path(__file__).resolve().parent
 PAGE_SIZE = 48
+LOOP_MAX_FRAMES = 48
+LOOP_FRAME_CHOICES = (12, 24, 48)
 DERIVATIVE_CACHE = "public, max-age=31536000, immutable"
 ORIGINAL_CACHE = "public, max-age=86400"
 KIND_LABELS = {"band": "Bands", "composite": "Composites", "derived": "Derived"}
@@ -81,7 +84,7 @@ def create_app(
         yield
 
     app = FastAPI(title="sat-datasite", lifespan=lifespan, docs_url=None, redoc_url=None)
-    app.mount("/static", StaticFiles(directory=HERE / "static"), name="static")
+    app.mount("/static", StaticFiles(directory=urls.STATIC_DIR), name="static")
     templates = Jinja2Templates(directory=HERE / "templates")
     templates.env.globals.update(
         sector_url=urls.sector_url,
@@ -92,6 +95,11 @@ def create_app(
         emwin_product_url=urls.emwin_product_url,
         emwin_image_page_url=urls.emwin_image_page_url,
         emwin_image_url=urls.emwin_image_url,
+        loop_url=urls.loop_url,
+        loop_ending_at_url=urls.loop_ending_at_url,
+        emwin_loop_url=urls.emwin_loop_url,
+        emwin_loop_ending_at_url=urls.emwin_loop_ending_at_url,
+        static_url=urls.static_url,
         humanize_age=humanize_age,
         utc_label=utc_label,
     )
@@ -302,6 +310,104 @@ def create_app(
     def emwin_product_json(e: dict) -> dict:
         return {"key": e["key"], "name": e["name"], "subject": e["subject"]}
 
+    # ------------------------------------------------------------ loops
+
+    LoopFrames = Query(urls.LOOP_DEFAULT_FRAMES, ge=1, le=LOOP_MAX_FRAMES)
+
+    def loop_frame(frame_id: str, time_iso: str, row, page_url: str, image_urls: dict) -> dict:
+        """One loop frame; the same fields for both sources (``id`` is the URL natural key)."""
+        return {
+            "id": frame_id,
+            "time": time_iso,
+            "label": utc_label(time_iso),
+            "page_url": page_url,
+            "width": row["width"],
+            "height": row["height"],
+            "thumb": image_urls["thumb"],
+            "display": image_urls["display"],
+        }
+
+    def goes_loop(conn, sat: str, sector: str, key: str, end: str | None, frames: int) -> dict:
+        """Frames (oldest first) of a GOES product loop; 404 for an unknown product or bad end."""
+        ref = require_sector(conn, sat, sector)
+        newest = require_product(conn, ref, key)
+        start = None
+        if end is not None:
+            start = ts_from_slug(end)
+            if start is None or db.get_product(conn, sat, sector, key, start) is None:
+                raise HTTPException(404, "no such image")
+        rows = db.loop_frames(conn, ref.satellite, ref.sector, key, end=start, limit=frames)
+        return {
+            "product": {"key": newest["key"], "name": newest["display_name"]},
+            "frames": [
+                loop_frame(
+                    ts_slug(r["start_time"]),
+                    r["start_time"],
+                    r,
+                    urls.image_page_url(r),
+                    urls.image_urls(r),
+                )
+                for r in reversed(rows)
+            ],
+            "ref": ref,
+            "row": newest,
+        }
+
+    def emwin_loop(conn, key: str, end: str | None, frames: int) -> dict:
+        """Frames (oldest first) of an EMWIN product loop; 404 for an unknown product or bad end."""
+        newest = require_emwin_product(conn, key)
+        ident = None
+        if end is not None:
+            ident = parse_emwin_image_id(end)
+            if ident is None or db.get_emwin_image(conn, key, *ident) is None:
+                raise HTTPException(404, "no such image")
+        rows = db.emwin_loop_frames(conn, key, end=ident, limit=frames)
+        entries = [emwin_entry(r) for r in reversed(rows)]
+        return {
+            "product": {"key": newest["key"], "name": newest["name"]},
+            "frames": [
+                loop_frame(
+                    e["image_id"],
+                    e["issued_time"],
+                    e,
+                    urls.emwin_image_page_url(e),
+                    urls.emwin_image_urls(e),
+                )
+                for e in entries
+            ],
+            "row": newest,
+        }
+
+    async def loop_page(request: Request, conn, loop: dict, *, end: str | None, frames: int,
+                        heading: str, subtitle: str, crumbs: list, history_url: str,
+                        poll_url: str):
+        live = end is None
+        page_frames = loop["frames"]
+        return templates.TemplateResponse(
+            request,
+            "loop.html",
+            {
+                "heading": heading,
+                "subtitle": subtitle,
+                "crumbs": crumbs,
+                "history_url": history_url,
+                "live": live,
+                "end": end,
+                "first": page_frames[0],
+                "last": page_frames[-1],
+                "frames": page_frames,
+                "frame_count": frames,
+                "frame_choices": sorted({*LOOP_FRAME_CHOICES, frames}),
+                "data": {
+                    "product": loop["product"],
+                    "live": live,
+                    "poll_url": poll_url if live else None,
+                    "frames": page_frames,
+                },
+                **(await status_context(conn)),
+            },
+        )
+
     # ------------------------------------------------------------ JSON API
 
     # EMWIN API routes come before /api/{sat}/{sector}/... so "emwin" is never a satellite.
@@ -331,6 +437,11 @@ def create_app(
             "has_more": has_more,
             "items": [emwin_image_json(e) for e in items],
         }
+
+    @app.get("/api/emwin/products/{key}/loop")
+    def api_emwin_loop(key: str, end: str | None = None, frames: int = LoopFrames, conn=Conn):
+        loop = emwin_loop(conn, key, end, frames)
+        return {"product": loop["product"], "frames": loop["frames"]}
 
 
     def product_json(row) -> dict:
@@ -441,6 +552,14 @@ def create_app(
             ],
         }
 
+    @app.get("/api/{sat}/{sector}/products/{key}/loop")
+    def api_loop(
+        sat: str, sector: str, key: str, end: str | None = None, frames: int = LoopFrames,
+        conn=Conn,
+    ):
+        loop = goes_loop(conn, sat, sector, key, end, frames)
+        return {"product": loop["product"], "frames": loop["frames"]}
+
     @app.get("/api/{sat}/{sector}/times/{ts}")
     def api_time(sat: str, sector: str, ts: str, conn=Conn):
         start = require_ts(ts)
@@ -507,6 +626,23 @@ def create_app(
                 "has_more": has_more,
                 **(await status_context(conn)),
             },
+        )
+
+    # Registered before /emwin/{key}/{image_id}/, which would otherwise take "loop" as an ID.
+    @app.get("/emwin/{key}/loop/", response_class=HTMLResponse)
+    async def emwin_loop_page(
+        request: Request, key: str, end: str | None = None, frames: int = LoopFrames, conn=Conn
+    ):
+        loop = emwin_loop(conn, key, end, frames)
+        e = loop["row"]
+        return await loop_page(
+            request, conn, loop, end=end, frames=frames,
+            heading=e["name"],
+            subtitle=f"EMWIN · {e['subject']}",
+            crumbs=[("EMWIN", urls.emwin_catalog_url()), (e["subject"], None),
+                    (f"{e['name']} history", urls.emwin_product_url(e))],
+            history_url=urls.emwin_product_url(e),
+            poll_url=urls.emwin_loop_api_url(e, frames=frames),
         )
 
     @app.get("/emwin/{key}/{image_id}/", response_class=HTMLResponse)
@@ -576,6 +712,29 @@ def create_app(
             },
         )
 
+    # Registered before /{sat}/{sector}/{key}/{ts}/, which would otherwise take "loop" as a time.
+    @app.get("/{sat}/{sector}/{key}/loop/", response_class=HTMLResponse)
+    async def loop_page_goes(
+        request: Request,
+        sat: str,
+        sector: str,
+        key: str,
+        end: str | None = None,
+        frames: int = LoopFrames,
+        conn=Conn,
+    ):
+        loop = goes_loop(conn, sat, sector, key, end, frames)
+        ref, row = loop["ref"], loop["row"]
+        return await loop_page(
+            request, conn, loop, end=end, frames=frames,
+            heading=row["display_name"],
+            subtitle=f"{ref.satellite} · {ref.sector}",
+            crumbs=[("Latest", "/"), (f"{ref.satellite} · {ref.sector}", urls.sector_url(row)),
+                    (f"{row['display_name']} history", urls.product_url(row))],
+            history_url=urls.product_url(row),
+            poll_url=urls.loop_api_url(row, frames=frames),
+        )
+
     @app.get("/{sat}/{sector}/{key}/{ts}/", response_class=HTMLResponse)
     async def image_page(request: Request, sat: str, sector: str, key: str, ts: str, conn=Conn):
         start = require_ts(ts)
@@ -597,7 +756,7 @@ def create_app(
                 "older": older,
                 "newer": newer,
                 "groups": grouped(switch),
-                "color_scale": f"/static/lut/{lut}" if lut else None,
+                "color_scale": urls.static_url(f"lut/{lut}") if lut else None,
                 **(await status_context(conn)),
             },
         )

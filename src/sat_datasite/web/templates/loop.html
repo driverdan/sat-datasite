@@ -1,0 +1,60 @@
+{% extends "base.html" %}
+{% block title %}{{ heading }} loop · {{ subtitle }}{% endblock %}
+{% block content %}
+  <nav class="crumbs">
+    {% for label, url in crumbs %}{% if not loop.first %} › {% endif %}{% if url %}<a href="{{ url }}">{{ label }}</a>{% else %}{{ label }}{% endif %}{% endfor %}
+    › Loop
+  </nav>
+  <h1>{{ heading }} loop
+    {% if live %}<span class="loop-mode live">live</span>{% else %}<span class="loop-mode">ending <time class="loop-end" datetime="{{ last.time }}">{{ last.label }}</time></span>{% endif %}
+  </h1>
+  <p class="muted">{{ subtitle }}</p>
+  <p class="loop-span"><span class="loop-count">{{ frames | length }}</span> frames
+    · <time class="loop-first" datetime="{{ first.time }}">{{ first.label }}</time>
+    to <time class="loop-last" datetime="{{ last.time }}">{{ last.label }}</time></p>
+
+  <div class="loop-player" tabindex="0" aria-label="{{ heading }} loop player">
+    <div class="loop-stage" style="aspect-ratio: {{ last.width }} / {{ last.height }}">
+      <img class="loop-fallback" src="{{ last.display }}" alt="{{ heading }}, {{ last.label }}"
+           width="{{ last.width }}" height="{{ last.height }}">
+    </div>
+    <p class="loop-frame">
+      <a class="loop-time" href="{{ last.page_url }}">{{ last.label }}</a>
+      <span class="loop-pos muted" hidden></span>
+    </p>
+    <div class="loop-loading" hidden>
+      <progress class="loop-progress" max="{{ frames | length }}" value="0" aria-label="Loading frames"></progress>
+      <span class="loop-progress-text muted"></span>
+    </div>
+    <div class="loop-controls" hidden>
+      <button type="button" class="loop-first-btn" aria-label="First frame" title="First frame">|&lt;</button>
+      <button type="button" class="loop-prev" aria-label="Previous frame" title="Previous frame">&lt;</button>
+      <button type="button" class="loop-play" aria-label="Play" title="Play">&#9654;</button>
+      <button type="button" class="loop-next" aria-label="Next frame" title="Next frame">&gt;</button>
+      <button type="button" class="loop-last-btn" aria-label="Last frame" title="Last frame">&gt;|</button>
+      <input type="range" class="loop-scrub" min="0" max="{{ frames | length - 1 }}" step="1"
+             value="{{ frames | length - 1 }}" aria-label="Frame" aria-valuetext="{{ last.label }}">
+      <label class="loop-speed-label">Speed
+        <select class="loop-speed">
+          <option value="600">slow</option>
+          <option value="300" selected>normal</option>
+          <option value="150">fast</option>
+        </select>
+      </label>
+    </div>
+  </div>
+
+  <form class="filters loop-picker" method="get">
+    <label>Frames
+      <select name="frames">
+        {% for n in frame_choices %}<option value="{{ n }}"{% if n == frame_count %} selected{% endif %}>{{ n }}</option>{% endfor %}
+      </select>
+    </label>
+    {% if end %}<input type="hidden" name="end" value="{{ end }}">{% endif %}
+    <button type="submit">Show</button>
+  </form>
+  <p><a href="{{ history_url }}">{{ heading }} history</a></p>
+
+  <script type="application/json" id="loop-data">{{ data | tojson }}</script>
+  <script src="{{ static_url('loop.js') }}" defer></script>
+{% endblock %}

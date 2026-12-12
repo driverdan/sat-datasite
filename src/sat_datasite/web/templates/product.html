@@ -3,6 +3,7 @@
 {% block content %}
   <nav class="crumbs"><a href="/">Latest</a> › <a href="{{ sector_url(product) }}">{{ ref.satellite }} · {{ ref.sector }}</a></nav>
   <h1>{{ product.display_name }}{% if product.description %} <span class="muted">{{ product.description }}</span>{% endif %}</h1>
+  <p><a class="loop-link" href="{{ loop_url(product) }}">&#9654; Live loop</a></p>
   <form class="filters" method="get">
     <label>Date (UTC) <input type="date" name="date" value="{{ date }}"></label>
     <button type="submit">Filter</button>
