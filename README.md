@@ -190,3 +190,41 @@ SatDump's decoder was sampled every 10 s from `:8080/api`, during the backfill a
 | Lock losses | 0 | 0 |
 
 Median BER under load was within 4% of the baseline, inside the ±20% acceptance limit, with no lock losses, so the default worker count is safe on this host.
+
+## Development
+
+The project is managed with [uv](https://docs.astral.sh/uv/) and needs Python 3.12.
+
+```sh
+uv sync                              # install the app and the dev tools
+uv run pre-commit install            # once per clone: install the commit hook
+uv run pytest                        # run the tests
+uv run pre-commit run --all-files    # run every hook on the whole repo
+```
+
+### Linting and formatting
+
+[Ruff](https://docs.astral.sh/ruff/) lints and formats the Python code. Its settings are in `pyproject.toml` and its version is pinned in `uv.lock`. Run it as `uv run ruff`, not `uvx ruff`, so you get the pinned version:
+
+```sh
+uv run ruff check --fix .    # lint, applying safe fixes
+uv run ruff format .         # format
+```
+
+The commit hook runs both on the staged Python files. Git worktrees share the hook, so they are covered by the one install.
+
+- **When the hook changes a file, the commit fails.** Review the change, stage it and commit again.
+- **A file with both staged and unstaged changes can't be fixed by the hook.** The commit fails with "Stashed changes conflicted with hook auto-fixes" and the file is left as it was. Stage or stash the rest of the file, or run the two commands above on it yourself.
+- **The hook needs `uv` on `PATH`.** A git GUI or editor that can't find it fails the commit with "Executable `uv` not found".
+
+Hooks are listed in `.pre-commit-config.yaml`. Its header explains how to add one for another file type.
+
+### Blame
+
+One commit reformatted the whole codebase. To keep it out of `git blame`, run this once per clone:
+
+```sh
+git config blame.ignoreRevsFile .git-blame-ignore-revs
+```
+
+With that set, `git blame` fails on a checkout from before `.git-blame-ignore-revs` existed. Unset it, or pass `--ignore-revs-file ""`, for those.

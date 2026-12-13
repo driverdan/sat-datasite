@@ -15,6 +15,7 @@ Design notes (see openspec design D3-D7):
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import logging
 import os
@@ -623,7 +624,7 @@ class Ingestor:
             ids = [j.product_id for j in self.in_flight.values() if j.table == table]
             if not ids:
                 return "", []
-            return "AND id_ NOT IN (%s)" % ",".join("?" * len(ids)), ids
+            return f"AND id_ NOT IN ({','.join('?' * len(ids))})", ids
 
         deriv = self.settings.derivatives_dir
         candidates: list[tuple[str, int, Job]] = []
@@ -931,10 +932,8 @@ class Ingestor:
                     dirs.add(path.parent)
                     stats.derivatives += 1
         for d in dirs:
-            try:
+            with contextlib.suppress(OSError):
                 os.rmdir(d)  # only when empty: IMAGES/ and L2/ scans can share one
-            except OSError:
-                pass
 
     def _prune_scan(self, rel: str, stats: PruneStats, warnings: list[str]) -> None:
         """Delete one expired scan directory, then the rows whose source is really gone."""

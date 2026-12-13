@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Notes for coding agents working in this repo. The README covers settings, routes and deployment. Read it first; this file doesn't repeat it.
+Notes for coding agents working in this repo. The README covers settings, routes, deployment and development setup. Read it first; this file doesn't repeat it.
 
 ## Commands
 
@@ -9,10 +9,23 @@ uv sync                                   # install deps (Python 3.12, uv-manage
 uv run pytest                             # full suite, about 4 s; no network, no Docker
 uv run sat-datasite ingest --once         # one walk, then process until idle (needs SATDS_* paths)
 uv run sat-datasite web                   # dev server on :8000
+uv run ruff check --fix .                 # lint Python, applying safe fixes
+uv run ruff format .                      # format Python
+uv run pre-commit run --all-files         # every commit hook, on the whole repo
 openspec validate <change> --strict       # validate planning artifacts
 ```
 
 `uv run pytest` exits with code 5 when no tests are collected. That's pytest's "no tests" code, not a failure.
+
+## Linting and commit hook
+
+- **Run `uv run pre-commit run --all-files` before committing.** The commit hook runs ruff (lint, then format) on staged Python files, and a hook that changes a file fails the commit. Stage the changes and commit again.
+- **The hook also runs in git worktrees,** which share the clone's hooks. It builds a missing `.venv` from `uv.lock` on first use.
+- **A file with both staged and unstaged changes can't be auto-fixed.** The hook rolls its fix back and the commit fails. Stage the whole file, or run ruff on it yourself.
+- **Use `uv run ruff`, not `uvx ruff`.** Only the first uses the version pinned in `uv.lock`.
+- **Ruff settings are in `pyproject.toml`.** The formatter owns line length (100), and it skips Markdown.
+- **A hook for another file type goes in `.pre-commit-config.yaml`.** Its header describes the two ways to add one. Keep `uv run pre-commit run --all-files` as the one whole-repo check.
+- **Never amend, rebase or squash a commit listed in `.git-blame-ignore-revs`.** The file refers to it by hash.
 
 ## Layout
 
@@ -26,6 +39,7 @@ openspec validate <change> --strict       # validate planning artifacts
 | `src/sat_datasite/status.py` | SatDump `/api` client (2 s timeout, 5 s cache) and per-sector freshness. |
 | `src/sat_datasite/web/` | FastAPI app factory `create_app(settings, status_client=, clock=)`, `urls.py` URL builders, Jinja templates, vendored `htmx.min.js` (2.0.4) and L2 color tables (`static/lut/`). |
 | `src/sat_datasite/web/static/loop.js` | The loop player, plain JS with no build step. It reads the frames the server embeds in `#loop-data`, stacks the decoded `<img>` elements and toggles which is shown: swapping one `<img>`'s `src` drops frames on 2048² images. Loop pages (`…/{key}/loop/`) **must be registered before** the `{ts}` and `{image_id}` page routes, which would otherwise take `loop` as a time or ID and 404. No automated JS tests; check the player in Firefox. |
+| `.pre-commit-config.yaml` | Commit hooks, one entry per tool. Ruff runs from the project environment (`uv run --frozen`), so `uv.lock` is its only version pin. |
 | `tests/conftest.py` | `build_tree()` builds a fake SatDump tree with every edge case (see below), plus `make_settings()`. |
 | `openspec/` | Specs and change history. Requirements live in `openspec/changes/*/specs/` until archived to `openspec/specs/`. |
 

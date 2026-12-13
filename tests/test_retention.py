@@ -2,6 +2,7 @@
 
 import os
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
@@ -394,4 +395,4 @@ def test_remove_file(tmp_path):
 
 
 def test_module_has_no_database_access():
-    assert "sqlite" not in open(retention.__file__).read()
+    assert "sqlite" not in Path(retention.__file__).read_text()

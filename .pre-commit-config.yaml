@@ -1,0 +1,38 @@
+# Commit hooks, run by pre-commit (https://pre-commit.com).
+#
+#   uv run pre-commit install           once per clone; worktrees share it
+#   uv run pre-commit run --all-files   check the whole repo with every hook
+#
+# A hook that changes a file fails the commit. Review the change, stage it and
+# commit again.
+#
+# Adding a file type: add one hook, limited to its files with `types`,
+# `types_or` or `files`. There are two ways to do it.
+#
+# 1. The tool installs into the uv environment (a Python package). Add it to
+#    the `dev` group in pyproject.toml and add a hook to a `repo: local` block
+#    below, with `language: system` and an entry that starts
+#    `uv run --frozen`. uv.lock is then its only version pin.
+#
+# 2. The tool comes from another ecosystem (prettier or biome for JavaScript,
+#    for example). Add a new `- repo: <url>` block with a `rev:` pin and the
+#    hook ids it provides. pre-commit installs and caches the tool itself.
+#    Update the pin with `uv run pre-commit autoupdate`.
+
+repos:
+  # Python: ruff, at the version in uv.lock. Settings are in pyproject.toml.
+  # Lint runs first, because its fixes can leave code that needs formatting.
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: ruff check
+        entry: uv run --frozen ruff check --fix --force-exclude
+        language: system
+        types_or: [python, pyi]
+        require_serial: true
+      - id: ruff-format
+        name: ruff format
+        entry: uv run --frozen ruff format --force-exclude
+        language: system
+        types_or: [python, pyi]
+        require_serial: true

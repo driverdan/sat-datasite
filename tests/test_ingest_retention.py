@@ -499,9 +499,11 @@ def test_error_in_the_middle_of_a_step_still_logs_what_was_deleted(old, cfg, cap
         raise RuntimeError("database is locked")
 
     ing._prune_file = boom
-    with caplog.at_level(logging.INFO, logger="sat_datasite.ingest"):
-        with pytest.raises(RuntimeError):
-            ing.prune_if_due()
+    with (
+        caplog.at_level(logging.INFO, logger="sat_datasite.ingest"),
+        pytest.raises(RuntimeError),
+    ):
+        ing.prune_if_due()
     assert "removed scan_dirs=4" in caplog.text
     assert state(cfg) is None  # not completed: the next pass carries on
     assert not ing.conn.in_transaction
