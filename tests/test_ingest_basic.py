@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 from sat_datasite import db
-from sat_datasite.ingest import InlineExecutor, Ingestor, walk
+from sat_datasite.ingest import Ingestor, InlineExecutor, walk
 from tests.conftest import (
     EMWIN_NWS,
     LRIT_PAC24,
@@ -162,7 +162,9 @@ def test_changed_size_or_mtime_detected(settings, tree):
     write_png(f, size=(70, 70), mtime=OLD_MTIME + 5)
     stats = ing.walk_and_index()
     assert stats.changed == 1
-    assert products(ing.conn)[str(f.relative_to(tree.root))]["src_mtime_ns"] == (OLD_MTIME + 5) * 10**9
+    assert (
+        products(ing.conn)[str(f.relative_to(tree.root))]["src_mtime_ns"] == (OLD_MTIME + 5) * 10**9
+    )
     ing.close()
 
 
@@ -188,7 +190,9 @@ def test_fresh_file_not_visible_until_settled(settings, tree):
 def test_run_once_produces_ready_rows(settings):
     make_ingestor(settings).run_once()
     conn = db.connect(settings.db_path)
-    by_status = dict(conn.execute("SELECT status, COUNT(*) FROM products GROUP BY status").fetchall())
+    by_status = dict(
+        conn.execute("SELECT status, COUNT(*) FROM products GROUP BY status").fetchall()
+    )
     assert by_status.get("ready", 0) == 12
     assert by_status.get("error") == 1  # the truncated PNG
     last = db.get_state(conn, "last_pass_at")

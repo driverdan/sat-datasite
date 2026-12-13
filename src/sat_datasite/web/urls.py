@@ -69,8 +69,7 @@ def product_url(row: Mapping, key: str | None = None, **params) -> str:
 def image_page_url(row: Mapping) -> str:
     """Page for one product at one time (needs scan + product columns)."""
     return (
-        f"/{row['sat_slug']}/{row['sector_slug']}/{quote(row['key'])}/"
-        f"{ts_slug(row['start_time'])}/"
+        f"/{row['sat_slug']}/{row['sector_slug']}/{quote(row['key'])}/{ts_slug(row['start_time'])}/"
     )
 
 

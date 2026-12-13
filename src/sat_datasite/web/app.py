@@ -378,9 +378,19 @@ def create_app(
             "row": newest,
         }
 
-    async def loop_page(request: Request, conn, loop: dict, *, end: str | None, frames: int,
-                        heading: str, subtitle: str, crumbs: list, history_url: str,
-                        poll_url: str):
+    async def loop_page(
+        request: Request,
+        conn,
+        loop: dict,
+        *,
+        end: str | None,
+        frames: int,
+        heading: str,
+        subtitle: str,
+        crumbs: list,
+        history_url: str,
+        poll_url: str,
+    ):
         live = end is None
         page_frames = loop["frames"]
         return templates.TemplateResponse(
@@ -442,7 +452,6 @@ def create_app(
     def api_emwin_loop(key: str, end: str | None = None, frames: int = LoopFrames, conn=Conn):
         loop = emwin_loop(conn, key, end, frames)
         return {"product": loop["product"], "frames": loop["frames"]}
-
 
     def product_json(row) -> dict:
         return {
@@ -554,7 +563,11 @@ def create_app(
 
     @app.get("/api/{sat}/{sector}/products/{key}/loop")
     def api_loop(
-        sat: str, sector: str, key: str, end: str | None = None, frames: int = LoopFrames,
+        sat: str,
+        sector: str,
+        key: str,
+        end: str | None = None,
+        frames: int = LoopFrames,
         conn=Conn,
     ):
         loop = goes_loop(conn, sat, sector, key, end, frames)
@@ -636,11 +649,18 @@ def create_app(
         loop = emwin_loop(conn, key, end, frames)
         e = loop["row"]
         return await loop_page(
-            request, conn, loop, end=end, frames=frames,
+            request,
+            conn,
+            loop,
+            end=end,
+            frames=frames,
             heading=e["name"],
             subtitle=f"EMWIN · {e['subject']}",
-            crumbs=[("EMWIN", urls.emwin_catalog_url()), (e["subject"], None),
-                    (f"{e['name']} history", urls.emwin_product_url(e))],
+            crumbs=[
+                ("EMWIN", urls.emwin_catalog_url()),
+                (e["subject"], None),
+                (f"{e['name']} history", urls.emwin_product_url(e)),
+            ],
             history_url=urls.emwin_product_url(e),
             poll_url=urls.emwin_loop_api_url(e, frames=frames),
         )
@@ -677,8 +697,7 @@ def create_app(
             {
                 "ref": ref,
                 "groups": [
-                    (label, [{"row": r, "age": age(r)} for r in rs])
-                    for label, rs in grouped(rows)
+                    (label, [{"row": r, "age": age(r)} for r in rs]) for label, rs in grouped(rows)
                 ],
                 **(await status_context(conn)),
             },
@@ -726,11 +745,18 @@ def create_app(
         loop = goes_loop(conn, sat, sector, key, end, frames)
         ref, row = loop["ref"], loop["row"]
         return await loop_page(
-            request, conn, loop, end=end, frames=frames,
+            request,
+            conn,
+            loop,
+            end=end,
+            frames=frames,
             heading=row["display_name"],
             subtitle=f"{ref.satellite} · {ref.sector}",
-            crumbs=[("Latest", "/"), (f"{ref.satellite} · {ref.sector}", urls.sector_url(row)),
-                    (f"{row['display_name']} history", urls.product_url(row))],
+            crumbs=[
+                ("Latest", "/"),
+                (f"{ref.satellite} · {ref.sector}", urls.sector_url(row)),
+                (f"{row['display_name']} history", urls.product_url(row)),
+            ],
             history_url=urls.product_url(row),
             poll_url=urls.loop_api_url(row, frames=frames),
         )

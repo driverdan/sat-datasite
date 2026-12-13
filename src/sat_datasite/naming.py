@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 SATELLITE_RE = re.compile(r"^GOES-\d+$")
@@ -119,7 +119,7 @@ def parse_scan_dir(satellite: str, sector: str, name: str) -> ScanDir | None:
     if not m:
         return None
     try:
-        start = datetime(*map(int, m.groups()), tzinfo=timezone.utc)
+        start = datetime(*map(int, m.groups()), tzinfo=UTC)
     except ValueError:
         return None
     return ScanDir(satellite, sector, start)
@@ -197,11 +197,11 @@ def lut_path(key: str) -> Path | None:
 
 
 def format_iso(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def parse_iso(text: str) -> datetime:
-    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    return datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
 
 
 def ts_slug(start_iso: str) -> str:
@@ -215,7 +215,7 @@ def ts_from_slug(slug: str) -> str | None:
     if not m:
         return None
     try:
-        dt = datetime(*map(int, m.groups()), tzinfo=timezone.utc)
+        dt = datetime(*map(int, m.groups()), tzinfo=UTC)
     except ValueError:
         return None
     return format_iso(dt)
@@ -302,7 +302,9 @@ EMWIN_PRODUCTS: dict[str, tuple[str, str, str]] = {
     "pac24_latestBW": ("lrit-pac24", "Marine", "Eastern Pacific 24 h wind and wave forecast"),
     "pac48_latestBW": ("lrit-pac48", "Marine", "Eastern Pacific 48 h wind and wave forecast"),
     "pac48per_latestBW": (
-        "lrit-pac48per", "Marine", "Eastern Pacific 48 h wave period and direction"
+        "lrit-pac48per",
+        "Marine",
+        "Eastern Pacific 48 h wave period and direction",
     ),
     "pacsfc24_latestBW": ("lrit-pacsfc24", "Marine", "Eastern Pacific 24 h surface forecast"),
     "pacsfc48_latestBW": ("lrit-pacsfc48", "Marine", "Eastern Pacific 48 h surface forecast"),
@@ -335,7 +337,7 @@ class EmwinName:
 
 def _iso_from_14(digits: str) -> str | None:
     try:
-        dt = datetime.strptime(digits, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+        dt = datetime.strptime(digits, "%Y%m%d%H%M%S").replace(tzinfo=UTC)
     except ValueError:
         return None
     return format_iso(dt)

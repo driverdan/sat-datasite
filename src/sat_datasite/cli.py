@@ -8,8 +8,9 @@ import sys
 
 
 def _cmd_web(args: argparse.Namespace) -> int:
-    from .config import get_settings, validate_settings
     import uvicorn
+
+    from .config import get_settings, validate_settings
 
     settings = get_settings()
     validate_settings(settings, role="web")

@@ -8,7 +8,7 @@ import signal
 import pytest
 
 from sat_datasite import db, ingest, retention
-from sat_datasite.ingest import PRUNE_BLOCKED, PRUNE_DONE, PRUNE_MORE, InlineExecutor, Ingestor
+from sat_datasite.ingest import PRUNE_BLOCKED, PRUNE_DONE, PRUNE_MORE, Ingestor, InlineExecutor
 from tests.conftest import (
     LRIT_OLD,
     LRIT_PAC24,
@@ -59,9 +59,7 @@ def cfg(tmp_path, old):
 
 
 def inline(settings, clock=None):
-    return Ingestor(
-        settings, clock=clock or Clock(), executor_factory=lambda n: InlineExecutor()
-    )
+    return Ingestor(settings, clock=clock or Clock(), executor_factory=lambda n: InlineExecutor())
 
 
 def index_all(ing):
@@ -154,9 +152,15 @@ def test_prune_removes_expired_sources_rows_and_derivatives(old, cfg, caplog):
     # Everything newer is untouched and still viewable.
     assert query(cfg, "SELECT COUNT(*) FROM products WHERE status = 'ready'") == [(12,)]
     assert query(cfg, "SELECT COUNT(*) FROM emwin_images WHERE status = 'ready'") == [(10,)]
-    for kept in (f"{METEOSAT}/{MET_NEW}", f"EMWIN/Text/{TEXT_NEW}", f"IMAGES/{LRIT_PAC24}",
-                 "IMAGES/GOES-19/Full Disk/2026-12-11_10-00-20/product.cbor",
-                 "IMAGES/GOES-19/Mesoscale 2", "IMAGES/Unknown", "IMAGES/abc.lrit.gif"):
+    for kept in (
+        f"{METEOSAT}/{MET_NEW}",
+        f"EMWIN/Text/{TEXT_NEW}",
+        f"IMAGES/{LRIT_PAC24}",
+        "IMAGES/GOES-19/Full Disk/2026-12-11_10-00-20/product.cbor",
+        "IMAGES/GOES-19/Mesoscale 2",
+        "IMAGES/Unknown",
+        "IMAGES/abc.lrit.gif",
+    ):
         assert os.path.lexists(old.root / kept), kept
     assert (old.outside / "old_secret.png").is_file()  # the link went, not its target
     assert float(state(cfg)) == RETAIN_NOW
@@ -241,7 +245,9 @@ def test_backlog_is_pruned_over_several_passes(old, cfg, monkeypatch, caplog):
     assert query(cfg, "SELECT status FROM products WHERE src_relpath = ?", new) == [("ready",)]
 
     results = prune_to_end(ing)
-    assert results[-1] == PRUNE_DONE and len(results) == 6  # 3 more scans (the last with the first file), 3 more files
+    assert (
+        results[-1] == PRUNE_DONE and len(results) == 6
+    )  # 3 more scans (the last with the first file), 3 more files
     assert old_sources_left(old) == [] and old_rows(cfg) == []
     assert not (old.images / "Unknown").exists()
     assert state(cfg) is not None
@@ -464,8 +470,11 @@ def test_row_orphaned_by_an_interrupted_prune_is_cleaned_up(tmp_path, old):
     index_all(ing)
     (old.root / METEOSAT / MET_OLD_A).unlink()
     assert ing.walk_and_index().emwin_removal_skipped == 1  # the guard holds it
-    thumb = query(settings, "SELECT thumb_relpath FROM emwin_images WHERE src_relpath = ?",
-                  f"{METEOSAT}/{MET_OLD_A}")[0][0]
+    thumb = query(
+        settings,
+        "SELECT thumb_relpath FROM emwin_images WHERE src_relpath = ?",
+        f"{METEOSAT}/{MET_OLD_A}",
+    )[0][0]
     assert ing.prune_if_due() == PRUNE_DONE
     assert old_rows(settings) == []
     assert not (settings.cache_dir / thumb).exists()
@@ -478,9 +487,7 @@ def test_orphan_cleanup_keeps_rows_of_a_missing_folder(old, cfg, tmp_path):
     index_all(ing)
     os.rename(old.root / METEOSAT, tmp_path / "meteosat_away")  # the folder is not listable
     assert ing.prune_if_due() == PRUNE_DONE
-    assert query(cfg, "SELECT COUNT(*) FROM emwin_images WHERE dir_relpath = ?", METEOSAT) == [
-        (3,)
-    ]
+    assert query(cfg, "SELECT COUNT(*) FROM emwin_images WHERE dir_relpath = ?", METEOSAT) == [(3,)]
     ing.close()
 
 
@@ -570,8 +577,9 @@ def test_product_pruned_while_in_flight_does_not_reappear(tmp_path, old):
         ing.collect(None)
     assert old_rows(settings) == []
     assert counts(settings) == (13, 11)
-    leftovers = [p for p in settings.derivatives_dir.rglob("*") if p.is_file() and (
-        "20261101" in str(p))]
+    leftovers = [
+        p for p in settings.derivatives_dir.rglob("*") if p.is_file() and ("20261101" in str(p))
+    ]
     assert leftovers == []  # the workers' output was discarded
     ing.close()
 

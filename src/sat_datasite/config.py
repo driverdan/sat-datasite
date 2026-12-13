@@ -11,7 +11,6 @@ from typing import Literal
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-
 # About a century: anything larger is a mistake, and far larger values overflow date maths.
 MAX_RETENTION_DAYS = 36500
 

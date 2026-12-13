@@ -142,7 +142,10 @@ def seeded(conn):
 
 
 def test_latest_default_skips_newest_scan_without_default(seeded):
-    rows = {(r["satellite"], r["sector"]): r for r in db.latest_default_images(seeded, ["abi-false-color", "band-13", "band-2"])}
+    rows = {
+        (r["satellite"], r["sector"]): r
+        for r in db.latest_default_images(seeded, ["abi-false-color", "band-13", "band-2"])
+    }
     fd = rows[FD]
     assert fd["key"] == "abi-false-color"
     assert fd["start_time"] == "2026-12-11T10:00:20Z"
@@ -182,7 +185,6 @@ def test_get_product_by_natural_key(seeded):
 def test_last_received_uses_mtime_not_scan_time(seeded):
     lr = db.last_received(seeded)
     assert lr[FD] == 9_000_000_000
-
 
 
 # ------------------------------------------------------------------ product-first queries
@@ -274,7 +276,9 @@ def test_overview_fallback_prefers_imagery_over_derived(conn):
 
 
 def test_overview_newest_derived_time_does_not_displace_default(l2):
-    rows = {(r["satellite"], r["sector"]): r for r in db.latest_default_images(l2, ["abi-false-color"])}
+    rows = {
+        (r["satellite"], r["sector"]): r for r in db.latest_default_images(l2, ["abi-false-color"])
+    }
     assert rows[FD]["key"] == "abi-false-color"
     assert rows[FD]["start_time"] == "2026-12-11T12:00:20Z"
 
@@ -293,15 +297,18 @@ def emwin(conn):
     add_emwin(conn, "RADALLAK", "2026-11-19T21:00:29Z", "001000")
     add_emwin(conn, "IMGFNT00", "2026-11-20T00:15:00Z", "001000")
     add_emwin(conn, "IMGFNT06", "2026-11-20T06:15:00Z", "001100")
-    add_emwin(conn, "pac24_latestBW", "2026-11-20T12:00:00Z", "", source="lrit",
-              mtime_ns=9_000_000_000)
+    add_emwin(
+        conn, "pac24_latestBW", "2026-11-20T12:00:00Z", "", source="lrit", mtime_ns=9_000_000_000
+    )
     return conn
 
 
 def test_emwin_history_orders_collision_pair_by_seq(emwin):
     rows = db.list_emwin_images(emwin, "radallak")
     assert [(r["issued_time"], r["seq"]) for r in rows] == [
-        (T, "002141"), (T, "002138"), ("2026-11-19T21:00:29Z", "001000"),
+        (T, "002141"),
+        (T, "002138"),
+        ("2026-11-19T21:00:29Z", "001000"),
     ]  # pending and error rows never appear
     day = db.list_emwin_images(emwin, "radallak", date="2026-11-19")
     assert [r["seq"] for r in day] == ["001000"]
@@ -391,7 +398,8 @@ def test_emwin_loop_frames_same_time_pair(conn):
     anchored = db.emwin_loop_frames(conn, "radallak", end=(T, "002138"), limit=24)
     assert [r["seq"] for r in anchored] == ["002138", "001000"]
     assert [r["seq"] for r in db.emwin_loop_frames(conn, "radallak", limit=2)] == [
-        "002141", "002138",
+        "002141",
+        "002138",
     ]
 
 

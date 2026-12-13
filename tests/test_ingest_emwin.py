@@ -9,7 +9,7 @@ from pathlib import Path
 
 from sat_datasite import db, ingest
 from sat_datasite.derivatives import Job
-from sat_datasite.ingest import InlineExecutor, Ingestor
+from sat_datasite.ingest import Ingestor, InlineExecutor
 from sat_datasite.naming import EMWIN_PRODUCTS
 from tests.conftest import (
     EMWIN_NWS,
@@ -55,10 +55,26 @@ def test_emwin_job_never_touches_the_same_id_product(settings, tree):
 
     out = settings.derivatives_dir / "emwin" / "test"
     jobs = [
-        Job(pid, str(good), os.stat(good).st_mtime_ns, str(out), "radallak", 32, 128,
-            table="emwin_images"),
-        Job(pid + 1, str(bad), os.stat(bad).st_mtime_ns, str(out), "radrefus", 32, 128,
-            table="emwin_images"),
+        Job(
+            pid,
+            str(good),
+            os.stat(good).st_mtime_ns,
+            str(out),
+            "radallak",
+            32,
+            128,
+            table="emwin_images",
+        ),
+        Job(
+            pid + 1,
+            str(bad),
+            os.stat(bad).st_mtime_ns,
+            str(out),
+            "radrefus",
+            32,
+            128,
+            table="emwin_images",
+        ),
     ]
     ing.due_jobs = lambda limit: jobs[:limit]
     assert ing.fill() == 2
@@ -88,12 +104,19 @@ def test_run_once_processes_emwin_and_imagery(settings):
     rows = {r["src_relpath"]: dict(r) for r in conn.execute("SELECT * FROM emwin_images")}
     a = rows[f"{EMWIN_NWS}/{RADALLAK_A}"]
     assert (a["source"], a["key"], a["issued_time"], a["seq"], a["dir_relpath"]) == (
-        "emwin", "radallak", "2026-11-20T21:15:29Z", "002138", "EMWIN/NWS"
+        "emwin",
+        "radallak",
+        "2026-11-20T21:15:29Z",
+        "002138",
+        "EMWIN/NWS",
     )
     assert a["thumb_relpath"].startswith("derivatives/emwin/radallak/20261120T211529Z-002138/")
     lrit = rows[f"IMAGES/{LRIT_PAC24}"]
     assert (lrit["source"], lrit["key"], lrit["seq"], lrit["dir_relpath"]) == (
-        "lrit", "lrit-pac24", "", "IMAGES"
+        "lrit",
+        "lrit-pac24",
+        "",
+        "IMAGES",
     )
     assert {r["key"] for r in rows.values() if r["product_id"].startswith("IMGFNT")} == {"imgfnt"}
     conn.close()
@@ -114,7 +137,8 @@ def test_changed_emwin_file_is_reprocessed(settings, tree):
     process_all(ing)
     path = tree.root / EMWIN_NWS / RADALLAK_A
     old = ing.conn.execute(
-        "SELECT thumb_relpath FROM emwin_images WHERE src_relpath = ?", (f"{EMWIN_NWS}/{RADALLAK_A}",)
+        "SELECT thumb_relpath FROM emwin_images WHERE src_relpath = ?",
+        (f"{EMWIN_NWS}/{RADALLAK_A}",),
     ).fetchone()[0]
     os.utime(path, (OLD_MTIME + 10, OLD_MTIME + 10))
     stats = ing.walk_and_index()
@@ -134,7 +158,9 @@ def test_key_conflict_skips_file_without_failing_the_pass(settings, tree, monkey
     monkeypatch.setitem(EMWIN_PRODUCTS, "foo_latestBW", ("lrit-foo", "Marine", "Foo BW"))
     write_image(tree.images / "20261120120000-foo_latest.lrit.gif", "GIF", "P", 0)
     write_image(tree.images / "20261120120000-foo_latestBW.lrit.gif", "GIF", "P", 0)
-    write_png(tree.scan("GOES-19", "Full Disk", "2026-12-11_10-50-20") / "G19_13_20261211T105020Z.png")
+    write_png(
+        tree.scan("GOES-19", "Full Disk", "2026-12-11_10-50-20") / "G19_13_20261211T105020Z.png"
+    )
     ing = inline(settings)
     with caplog.at_level(logging.WARNING):
         stats = ing.walk_and_index()
@@ -197,7 +223,12 @@ def test_due_jobs_interleave_by_time(settings, tree):
 def test_recover_covers_both_tables(settings):
     inline(settings).run_once()
     conn = db.connect(settings.db_path)
-    kept = [r[0] for r in conn.execute("SELECT thumb_relpath FROM emwin_images WHERE thumb_relpath IS NOT NULL")]
+    kept = [
+        r[0]
+        for r in conn.execute(
+            "SELECT thumb_relpath FROM emwin_images WHERE thumb_relpath IS NOT NULL"
+        )
+    ]
     conn.execute("UPDATE emwin_images SET status='processing' WHERE product_id='G10FDIUS'")
     conn.execute("UPDATE products SET status='processing' WHERE key='band-2'")
     conn.close()
@@ -207,9 +238,12 @@ def test_recover_covers_both_tables(settings):
     ing = inline(settings)
     assert not orphan.exists()
     assert all((settings.cache_dir / k).exists() for k in kept)
-    assert ing.conn.execute(
-        "SELECT status FROM emwin_images WHERE product_id='G10FDIUS'"
-    ).fetchone()[0] == "pending"
+    assert (
+        ing.conn.execute("SELECT status FROM emwin_images WHERE product_id='G10FDIUS'").fetchone()[
+            0
+        ]
+        == "pending"
+    )
     assert "processing" not in statuses(ing.conn, "products")
     ing.close()
 
@@ -279,9 +313,12 @@ def test_bulk_deletion_guarded_per_folder(settings, tree, caplog):
         name = f"Z_EIPZ00KWBC201200_C_KWIN_2026112012{i:02d}30_00126{i}-4-G10FDIUS.JPG"
         write_image(goes / name, "JPEG", "RGB", (40, 80, 160))
     ing = _ready(settings)
-    nws_rows = [r[0] for r in ing.conn.execute(
-        "SELECT src_relpath FROM emwin_images WHERE dir_relpath = 'EMWIN/NWS'"
-    )]
+    nws_rows = [
+        r[0]
+        for r in ing.conn.execute(
+            "SELECT src_relpath FROM emwin_images WHERE dir_relpath = 'EMWIN/NWS'"
+        )
+    ]
     assert len(nws_rows) == 8
     for rel in nws_rows:  # 7 of 8 NWS images disappear: more than the 0.5 fraction
         if not rel.endswith(RADALLAK_A):

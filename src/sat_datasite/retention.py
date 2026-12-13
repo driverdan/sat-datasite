@@ -19,7 +19,7 @@ import logging
 import os
 import stat
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from .naming import (
@@ -28,9 +28,9 @@ from .naming import (
     ROOT_PARSERS,
     emwin_text_stamp,
     format_iso,
-    iso_from_stamp,
     is_satellite_dir,
     is_sector_dir,
+    iso_from_stamp,
     parse_emwin_file,
     parse_lrit_file,
     parse_scan_dir,
@@ -140,9 +140,7 @@ def select_expired(data_dir: Path, now: float, retention_days: float) -> Selecti
                 if entries is None:
                     continue
                 if not entries:
-                    empties.append(
-                        EmptyDir(sector_rel, "sector", root_name, sat.name, sector.name)
-                    )
+                    empties.append(EmptyDir(sector_rel, "sector", root_name, sat.name, sector.name))
                 for entry in entries:
                     if not _is_real_dir(entry):
                         continue
@@ -160,7 +158,7 @@ def select_expired(data_dir: Path, now: float, retention_days: float) -> Selecti
     if not sel.images_listed or newest_images is None:
         return sel
 
-    sel.reference = min(datetime.fromtimestamp(now, tz=timezone.utc), newest_images)
+    sel.reference = min(datetime.fromtimestamp(now, tz=UTC), newest_images)
     sel.cutoff = sel.reference - timedelta(days=retention_days)
     cutoff_iso = format_iso(sel.cutoff)  # ISO UTC strings of one format order by time
     cutoff_stamp = sel.cutoff.strftime("%Y%m%d%H%M%S")

@@ -106,11 +106,15 @@ def connect(path: Path | str, *, create: bool = True) -> sqlite3.Connection:
     path = Path(path)
     if create:
         path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(path, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None,
-                               check_same_thread=False)
+        conn = sqlite3.connect(
+            path, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None, check_same_thread=False
+        )
     else:
         conn = sqlite3.connect(
-            f"file:{path}?mode=rw", uri=True, timeout=BUSY_TIMEOUT_MS / 1000, isolation_level=None,
+            f"file:{path}?mode=rw",
+            uri=True,
+            timeout=BUSY_TIMEOUT_MS / 1000,
+            isolation_level=None,
             check_same_thread=False,
         )
     conn.row_factory = sqlite3.Row
@@ -274,9 +278,7 @@ def newest_any_product(conn: sqlite3.Connection, satellite: str, sector: str) ->
     ).fetchone()
 
 
-def latest_default_images(
-    conn: sqlite3.Connection, default_keys: list[str]
-) -> list[sqlite3.Row]:
+def latest_default_images(conn: sqlite3.Connection, default_keys: list[str]) -> list[sqlite3.Row]:
     """Per satellite/sector: newest visible image of the first default key that has any image.
 
     Falls back to the newest visible product of any kind if no default key is present.
@@ -331,7 +333,7 @@ def list_product_images(
         f"""
         SELECT {SCAN_COLUMNS}, {PRODUCT_COLUMNS}
         FROM products p JOIN scans s ON s.id = p.scan_id
-        WHERE {' AND '.join(where)}
+        WHERE {" AND ".join(where)}
         ORDER BY s.start_time DESC, p.id LIMIT ? OFFSET ?
         """,
         [*params, limit, offset],
@@ -360,7 +362,7 @@ def loop_frames(
         f"""
         SELECT {SCAN_COLUMNS}, {PRODUCT_COLUMNS}
         FROM products p JOIN scans s ON s.id = p.scan_id
-        WHERE {' AND '.join(where)}
+        WHERE {" AND ".join(where)}
         ORDER BY s.start_time DESC, p.id LIMIT ?
         """,
         [*params, limit],
@@ -413,9 +415,7 @@ def nearest_images(
         candidates = [r for r in (at_or_before, after) if r is not None]
         if candidates:
             # min() keeps the first of equals, and the older candidate comes first.
-            out.append(
-                min(candidates, key=lambda r: abs(parse_iso(r["start_time"]) - target))
-            )
+            out.append(min(candidates, key=lambda r: abs(parse_iso(r["start_time"]) - target)))
     return out
 
 
@@ -549,7 +549,7 @@ def list_emwin_images(
     return conn.execute(
         f"""
         SELECT {EMWIN_COLUMNS} FROM emwin_images e
-        WHERE {' AND '.join(where)}
+        WHERE {" AND ".join(where)}
         ORDER BY e.issued_time DESC, e.seq DESC LIMIT ? OFFSET ?
         """,
         [*params, limit, offset],
@@ -575,7 +575,7 @@ def emwin_loop_frames(
     return conn.execute(
         f"""
         SELECT {EMWIN_COLUMNS} FROM emwin_images e
-        WHERE {' AND '.join(where)}
+        WHERE {" AND ".join(where)}
         ORDER BY e.issued_time DESC, e.seq DESC LIMIT ?
         """,
         [*params, limit],

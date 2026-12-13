@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -25,7 +25,7 @@ def test_full_disk_scan_dir():
     scan = parse_scan_dir("GOES-19", "Full Disk", "2026-12-11_14-50-20")
     assert scan.satellite == "GOES-19"
     assert scan.sector == "Full Disk"
-    assert scan.start == datetime(2026, 12, 11, 14, 50, 20, tzinfo=timezone.utc)
+    assert scan.start == datetime(2026, 12, 11, 14, 50, 20, tzinfo=UTC)
     assert scan.start_iso == "2026-12-11T14:50:20Z"
     assert (scan.sat_slug, scan.sector_slug) == ("goes-19", "full-disk")
 
@@ -179,7 +179,11 @@ def test_emwin_collision_pair_has_distinct_seqs():
 def test_lrit_chart_parsed():
     n = parse_lrit_file("20261114230000-pac24_latestBW.lrit.gif")
     assert (n.source, n.product_id, n.issued_iso, n.seq, n.ext) == (
-        "lrit", "pac24_latestBW", "2026-11-14T23:00:00Z", "", "gif"
+        "lrit",
+        "pac24_latestBW",
+        "2026-11-14T23:00:00Z",
+        "",
+        "gif",
     )
 
 
@@ -198,8 +202,13 @@ def test_non_emwin_files_rejected(name):
 
 
 @pytest.mark.parametrize(
-    "name", ["abc.lrit.gif", "20261120120000-_x.lrit.gif", "20261120120000-a-b.lrit.gif",
-             "20261120120000-pac24.gif"],
+    "name",
+    [
+        "abc.lrit.gif",
+        "20261120120000-_x.lrit.gif",
+        "20261120120000-a-b.lrit.gif",
+        "20261120120000-pac24.gif",
+    ],
 )
 def test_non_lrit_files_rejected(name):
     assert parse_lrit_file(name) is None
@@ -222,7 +231,7 @@ def test_bad_image_ids_rejected(image_id):
 def test_catalog_covers_all_real_products():
     emwin_ids = [k for k in EMWIN_PRODUCTS if k not in REAL_LRIT_NAMES]
     assert len(emwin_ids) == 40
-    assert REAL_LRIT_NAMES <= set(EMWIN_PRODUCTS)
+    assert set(EMWIN_PRODUCTS) >= REAL_LRIT_NAMES
 
 
 def test_catalog_subjects_and_key_shapes():

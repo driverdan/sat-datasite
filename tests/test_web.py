@@ -1,7 +1,6 @@
 """Web pages, image serving and JSON API (tasks 6.1-6.6)."""
 
 import hashlib
-import os
 import re
 import shutil
 
@@ -9,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from sat_datasite import db
-from sat_datasite.ingest import InlineExecutor, Ingestor
+from sat_datasite.ingest import Ingestor, InlineExecutor
 from sat_datasite.status import ReceiverStatus
 from sat_datasite.web import urls
 from sat_datasite.web.app import create_app
@@ -214,7 +213,9 @@ def test_derived_original_is_grayscale_source(client, tree):
     row = db.get_product(conn, "goes-19", "full-disk", "tpw", "2026-12-11T10:00:20Z")
     r = client.get(urls.image_url(row, "original"))
     assert r.status_code == 200
-    src = tree.l2_scan("GOES-19", "Full Disk", "2026-12-11_10-00-20") / "G19_TPW_20261211T100020Z.png"
+    src = (
+        tree.l2_scan("GOES-19", "Full Disk", "2026-12-11_10-00-20") / "G19_TPW_20261211T100020Z.png"
+    )
     assert r.content == src.read_bytes()
     assert client.get(urls.image_url(row, "display")).status_code == 200
 
@@ -227,11 +228,20 @@ def test_url_builders_product_first():
         "start_time": "2026-12-11T10:00:20Z",
         "src_mtime_ns": 42,
     }
-    assert urls.image_url(row, "display") == "/img/goes-19/full-disk/tpw/20261211T100020Z/display.42.webp"
-    assert urls.image_url(row, "original") == "/img/goes-19/full-disk/tpw/20261211T100020Z/original.42.png"
+    assert (
+        urls.image_url(row, "display")
+        == "/img/goes-19/full-disk/tpw/20261211T100020Z/display.42.webp"
+    )
+    assert (
+        urls.image_url(row, "original")
+        == "/img/goes-19/full-disk/tpw/20261211T100020Z/original.42.png"
+    )
     assert urls.image_page_url(row) == "/goes-19/full-disk/tpw/20261211T100020Z/"
     assert urls.product_url(row) == "/goes-19/full-disk/tpw/"
-    assert urls.product_url(row, date="2026-12-11", page=2) == "/goes-19/full-disk/tpw/?date=2026-12-11&page=2"
+    assert (
+        urls.product_url(row, date="2026-12-11", page=2)
+        == "/goes-19/full-disk/tpw/?date=2026-12-11&page=2"
+    )
     assert urls.product_url(row, "band-13") == "/goes-19/full-disk/band-13/"
     assert urls.sector_url(row) == "/goes-19/full-disk/"
 
@@ -331,7 +341,11 @@ def test_switcher_goes_to_nearest_time(client):
     assert links["band-2"] == ("/goes-19/full-disk/band-2/20261211T101020Z/", "10:10 UTC")
     order = list(links)
     assert order.index("abi-false-color") < order.index("acha") < order.index("band-13")
-    assert html.index("<h2>Composites</h2>") < html.index("<h2>Derived</h2>") < html.index("<h2>Bands</h2>")
+    assert (
+        html.index("<h2>Composites</h2>")
+        < html.index("<h2>Derived</h2>")
+        < html.index("<h2>Bands</h2>")
+    )
     assert client.get(links["acha"][0]).status_code == 200
 
 
@@ -396,7 +410,11 @@ def test_sector_index_grouped(client):
     r = client.get("/goes-19/full-disk/")
     assert r.status_code == 200
     text = r.text
-    assert text.index("<h2>Composites</h2>") < text.index("<h2>Derived</h2>") < text.index("<h2>Bands</h2>")
+    assert (
+        text.index("<h2>Composites</h2>")
+        < text.index("<h2>Derived</h2>")
+        < text.index("<h2>Bands</h2>")
+    )
     for key in ("band-2", "band-13", "abi-false-color", "tpw", "acha", "xyz"):
         assert f'data-product="{key}"' in text
     assert 'href="/goes-19/full-disk/tpw/"' in text  # history link
@@ -424,7 +442,9 @@ def test_product_history_by_date(client, settings, tree):
     r = client.get("/goes-19/full-disk/band-13/?date=2026-12-10")
     assert r.status_code == 200
     assert re.findall(r'<time datetime="([^"]+)"', r.text) == ["2026-12-10T23:50:20Z"]
-    all_dates = re.findall(r'<time datetime="([^"]+)"', client.get("/goes-19/full-disk/band-13/").text)
+    all_dates = re.findall(
+        r'<time datetime="([^"]+)"', client.get("/goes-19/full-disk/band-13/").text
+    )
     assert all_dates == sorted(all_dates, reverse=True) and len(all_dates) == 2
     assert client.get("/goes-19/full-disk/band-13/?date=nope").status_code == 422
 
@@ -460,7 +480,9 @@ def test_api_shapes(client):
     assert hist["page"] == 1 and hist["has_more"] is False
     assert [i["scan_time"] for i in hist["items"]] == ["2026-12-11T10:00:20Z"]
     assert hist["product"]["name"] == "Band 13"
-    assert client.get("/api/goes-19/full-disk/products/band-13?date=2026-12-12").json()["items"] == []
+    assert (
+        client.get("/api/goes-19/full-disk/products/band-13?date=2026-12-12").json()["items"] == []
+    )
     assert client.get("/api/goes-19/full-disk/products/band-99").status_code == 404
 
     at = client.get("/api/goes-19/full-disk/times/20261211T100020Z").json()
@@ -684,11 +706,13 @@ def test_loop_api_same_frame_shape(client):
 def test_loop_api_emwin_same_time_pair(client):
     live = client.get("/api/emwin/products/radallak/loop").json()["frames"]
     assert [f["id"] for f in live] == [
-        "20261120T211529Z-002138", "20261120T211529Z-002141", "20261120T220000Z-002300",
+        "20261120T211529Z-002138",
+        "20261120T211529Z-002141",
+        "20261120T220000Z-002300",
     ]
-    anchored = client.get(
-        "/api/emwin/products/radallak/loop?end=20261120T211529Z-002141"
-    ).json()["frames"]
+    anchored = client.get("/api/emwin/products/radallak/loop?end=20261120T211529Z-002141").json()[
+        "frames"
+    ]
     assert [f["id"] for f in anchored] == ["20261120T211529Z-002138", "20261120T211529Z-002141"]
 
 
@@ -744,8 +768,10 @@ def loop_data(html: str) -> dict:
     [
         ("/goes-19/full-disk/band-13/loop/", "/api/goes-19/full-disk/products/band-13/loop"),
         ("/emwin/radallak/loop/", "/api/emwin/products/radallak/loop"),
-        ("/emwin/radallak/loop/?end=20261120T211529Z-002141&frames=12",
-         "/api/emwin/products/radallak/loop?end=20261120T211529Z-002141&frames=12"),
+        (
+            "/emwin/radallak/loop/?end=20261120T211529Z-002141&frames=12",
+            "/api/emwin/products/radallak/loop?end=20261120T211529Z-002141&frames=12",
+        ),
     ],
 )
 def test_loop_page_embeds_api_frames(client, page, api):
@@ -798,8 +824,11 @@ def test_loop_page_no_js_fallback_live(client):
 
 def test_loop_page_no_js_fallback_anchored(client):
     html = client.get("/goes-19/full-disk/band-13/loop/?end=20261211T100020Z").text
-    assert re.search(r'ending <time class="loop-end" datetime="2026-12-11T10:00:20Z">'
-                     r"2026-12-11 10:00:20 UTC</time>", html)
+    assert re.search(
+        r'ending <time class="loop-end" datetime="2026-12-11T10:00:20Z">'
+        r"2026-12-11 10:00:20 UTC</time>",
+        html,
+    )
     assert "loop-mode live" not in html
     assert 'href="/goes-19/full-disk/band-13/">' in html
     assert f'<script src="{urls.static_url("loop.js")}" defer></script>' in html
@@ -844,11 +873,15 @@ def test_loop_json_block_is_escaped(seeded_client):
     [
         ("/goes-19/full-disk/tpw/", "/goes-19/full-disk/tpw/loop/"),
         ("/emwin/radallak/", "/emwin/radallak/loop/"),
-        ("/emwin/radallak/20261120T211529Z-002141/",
-         "/emwin/radallak/loop/?end=20261120T211529Z-002141"),
+        (
+            "/emwin/radallak/20261120T211529Z-002141/",
+            "/emwin/radallak/loop/?end=20261120T211529Z-002141",
+        ),
         ("/emwin/lrit-pac24/20261120T120000Z/", "/emwin/lrit-pac24/loop/?end=20261120T120000Z"),
-        ("/goes-19/full-disk/band-13/20261211T100020Z/",
-         "/goes-19/full-disk/band-13/loop/?end=20261211T100020Z"),
+        (
+            "/goes-19/full-disk/band-13/20261211T100020Z/",
+            "/goes-19/full-disk/band-13/loop/?end=20261211T100020Z",
+        ),
     ],
 )
 def test_links_into_loops(client, page, link):

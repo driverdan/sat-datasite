@@ -39,9 +39,7 @@ def derivative_name(key: str, variant: str, mtime_ns: int) -> str:
 
 
 def _target_mode(im: Image.Image) -> str:
-    has_alpha = im.mode in ("RGBA", "LA", "PA") or (
-        im.mode == "P" and "transparency" in im.info
-    )
+    has_alpha = im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
     return "RGBA" if has_alpha else "RGB"
 
 

@@ -70,7 +70,15 @@ def add_emwin(
         "src_relpath, src_size, src_mtime_ns, width, height, status, thumb_relpath, "
         "display_relpath) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 10, 10, ?, ?, ?)",
         (
-            source, product_id, key, issued, seq, folder, rel, mtime_ns, status,
+            source,
+            product_id,
+            key,
+            issued,
+            seq,
+            folder,
+            rel,
+            mtime_ns,
+            status,
             f"e/{key}/{seq}.thumb.webp" if status == "ready" else None,
             f"e/{key}/{seq}.display.webp" if status == "ready" else None,
         ),

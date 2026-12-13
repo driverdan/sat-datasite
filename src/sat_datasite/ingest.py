@@ -22,27 +22,27 @@ import signal
 import sqlite3
 import threading
 import time
-from concurrent.futures import Executor, Future, ProcessPoolExecutor, wait, FIRST_COMPLETED
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Executor, Future, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, field
 from multiprocessing import get_context
 from pathlib import Path
-from typing import Callable
 
 from . import db, retention
 from .config import Settings
 from .derivatives import Job, JobResult, make_derivatives
 from .naming import (
     EMWIN_ROOT,
+    ROOT_PARSERS,
     EmwinName,
     ProductName,
     ScanDir,
-    is_satellite_dir,
-    is_sector_dir,
-    ROOT_PARSERS,
-    lut_path,
     emwin_image_id,
     emwin_product,
+    is_satellite_dir,
+    is_sector_dir,
+    lut_path,
     parse_emwin_file,
     parse_lrit_file,
     parse_scan_dir,
@@ -430,7 +430,9 @@ class Ingestor:
                     )
                     stats.new += 1
                 elif row["src_size"] != f.size or row["src_mtime_ns"] != f.mtime_ns:
-                    files_to_delete += [p for p in (row["thumb_relpath"], row["display_relpath"]) if p]
+                    files_to_delete += [
+                        p for p in (row["thumb_relpath"], row["display_relpath"]) if p
+                    ]
                     self.conn.execute(
                         "UPDATE products SET src_size = ?, src_mtime_ns = ?, status = 'pending', "
                         "attempts = 0, worker_deaths = 0, next_attempt_at = 0, last_error = NULL, "
@@ -791,9 +793,7 @@ class Ingestor:
         if row["src_mtime_ns"] != job.src_mtime_ns:
             return  # source changed meanwhile; already reset to pending
         attempts = row["attempts"] + 1
-        log.warning(
-            "failed to process %s (attempt %d): %s", job.src_path, attempts, exc
-        )
+        log.warning("failed to process %s (attempt %d): %s", job.src_path, attempts, exc)
         self._set_error(job.table, job.product_id, attempts, f"{type(exc).__name__}: {exc}")
 
     def _record_success(self, job: Job, res: JobResult) -> None:
@@ -835,9 +835,7 @@ class Ingestor:
         """
         if not self.prune_due():
             return None
-        sel = retention.select_expired(
-            self.data_dir, self.clock(), self.settings.retention_days
-        )
+        sel = retention.select_expired(self.data_dir, self.clock(), self.settings.retention_days)
         if not sel.images_listed:
             if not self._prune_blocked_logged:
                 self._prune_blocked_logged = True
@@ -1038,7 +1036,9 @@ class Ingestor:
             return False
         return self.conn.execute(sql, args).fetchone() is not None
 
-    def _prune_empty_dir(self, d: retention.EmptyDir, stats: PruneStats, warnings: list[str]) -> None:
+    def _prune_empty_dir(
+        self, d: retention.EmptyDir, stats: PruneStats, warnings: list[str]
+    ) -> None:
         if self._dir_has_rows(d):
             return
         try:

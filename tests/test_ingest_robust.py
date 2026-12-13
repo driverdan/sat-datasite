@@ -14,14 +14,14 @@ from PIL import Image
 from sat_datasite import db
 from sat_datasite.derivatives import Job, _lut_palette, _resized, colorize, make_derivatives
 from sat_datasite.ingest import (
-    InlineExecutor,
-    Ingestor,
     MAX_WORKER_DEATHS,
+    Ingestor,
+    InlineExecutor,
     ingest_health,
     process_pool_factory,
 )
 from sat_datasite.naming import lut_path
-from tests.conftest import NOW, OLD_MTIME, make_settings, write_png, write_truncated_png
+from tests.conftest import NOW, OLD_MTIME, make_settings, write_png
 
 FD10 = ("GOES-19", "Full Disk", "2026-12-11_10-00-20")
 FD11 = ("GOES-19", "Full Disk", "2026-12-11_10-10-20")
@@ -250,8 +250,9 @@ def test_deleted_scan_dir_removed_with_derivatives(settings, tree):
     assert stats.removed == 3
     assert not any(t.exists() for t in thumbs)
     assert (
-        ing.conn.execute("SELECT COUNT(*) FROM scans WHERE dir_relpath LIKE ?", (f"%{FD11[2]}",))
-        .fetchone()[0]
+        ing.conn.execute(
+            "SELECT COUNT(*) FROM scans WHERE dir_relpath LIKE ?", (f"%{FD11[2]}",)
+        ).fetchone()[0]
         == 0
     )
     ing.close()
@@ -311,7 +312,9 @@ def test_missing_l2_root_keeps_derived_rows(settings, tree, caplog):
     ]
     assert len(derived_files) == 3
     shutil.rmtree(tree.l2)
-    (tree.scan("GOES-18", "Full Disk", "2026-12-11_09-50-21") / "G18_13_20261211T095021Z.png").unlink()
+    (
+        tree.scan("GOES-18", "Full Disk", "2026-12-11_09-50-21") / "G18_13_20261211T095021Z.png"
+    ).unlink()
     with caplog.at_level(logging.WARNING):
         stats = ing.walk_and_index()
     assert stats.removed == 1  # the imagery file
@@ -351,8 +354,10 @@ def test_newest_scan_processed_first(settings):
     for job in order:
         rel = str(Path(job.src_path).relative_to(settings.data_dir))
         if job.table == "products":
-            sql = ("SELECT s.start_time FROM products p JOIN scans s ON s.id=p.scan_id "
-                   "WHERE src_relpath=?")
+            sql = (
+                "SELECT s.start_time FROM products p JOIN scans s ON s.id=p.scan_id "
+                "WHERE src_relpath=?"
+            )
         else:
             sql = "SELECT issued_time FROM emwin_images WHERE src_relpath=?"
         times.append(ing.conn.execute(sql, (rel,)).fetchone()[0])
@@ -476,7 +481,9 @@ def test_drain_requeues_unfinished(settings):
     ing.stop_event.set()
     assert ing.fill() == 0  # no new submissions after stop
     ing.drain(grace=0.1)
-    status = ing.conn.execute("SELECT status FROM products WHERE id=?", (job.product_id,)).fetchone()[0]
+    status = ing.conn.execute(
+        "SELECT status FROM products WHERE id=?", (job.product_id,)
+    ).fetchone()[0]
     assert status == "pending"
     ing.close()
 

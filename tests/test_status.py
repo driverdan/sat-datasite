@@ -1,6 +1,7 @@
 """Receiver status client, freshness and status UI/API (tasks 7.1-7.3)."""
 
 import asyncio
+from datetime import UTC
 
 import httpx
 import pytest
@@ -49,7 +50,12 @@ def test_locked():
     respx.get(URL).mock(return_value=httpx.Response(200, json=LOCKED))
     s = fetch()
     assert s.available and s.locked
-    assert (s.snr_db, s.peak_snr_db, s.viterbi_ber, s.freq_offset_hz) == (5.03, 7.29, 0.0319, -180.24)
+    assert (s.snr_db, s.peak_snr_db, s.viterbi_ber, s.freq_offset_hz) == (
+        5.03,
+        7.29,
+        0.0319,
+        -180.24,
+    )
 
 
 @respx.mock
@@ -122,10 +128,11 @@ def _feeds(settings, now):
 
 def test_normal_hrit_delay_not_stale(tmp_path, tree):
     """Scan started 45 min ago, file received 5 min ago, threshold 90 -> not stale."""
-    from tests.conftest import write_png
-    from datetime import datetime, timezone
+    from datetime import datetime
 
-    scan_start = datetime(2026, 12, 11, 12, 0, 20, tzinfo=timezone.utc).timestamp()
+    from tests.conftest import write_png
+
+    scan_start = datetime(2026, 12, 11, 12, 0, 20, tzinfo=UTC).timestamp()
     now = scan_start + 45 * 60
     received = now - 5 * 60
     write_png(
@@ -253,7 +260,8 @@ def test_status_api_and_panel_include_emwin(app_client, respx_mock):
     assert set(body["emwin"]) == {"last_received", "age_seconds", "stale", "stale_after_minutes"}
     assert body["emwin"]["stale_after_minutes"] == 45
     assert all(
-        set(f) == {"satellite", "sector", "last_received", "age_seconds", "stale", "stale_after_minutes"}
+        set(f)
+        == {"satellite", "sector", "last_received", "age_seconds", "stale", "stale_after_minutes"}
         for f in body["feeds"]
     )
     panel = app_client.get("/partials/status").text

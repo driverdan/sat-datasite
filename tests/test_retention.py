@@ -1,7 +1,7 @@
 """Retention selection and deletion helpers (no database). Change add-retention-prune."""
 
 import os
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 import pytest
 
@@ -31,7 +31,7 @@ LONG_AGO = RETAIN_NOW - 60 * DAY  # a directory mtime past any cutoff used here
 
 
 def ts(text: str) -> float:
-    return datetime.fromisoformat(text).replace(tzinfo=timezone.utc).timestamp()
+    return datetime.fromisoformat(text).replace(tzinfo=UTC).timestamp()
 
 
 def set_mtime(path, when: float) -> None:
@@ -119,8 +119,12 @@ def test_an_entry_exactly_at_the_cutoff_is_kept(old):
     name_before = "Z_EIDA00KWBC111030_C_KWIN_20261111103019_000600-4-METFDIUS.JPG"
     text_at = "A_FPUS53KIND111030_C_KWIN_20261111103020_000700-3-ZFPINDIN.txt"
     text_before = "A_FPUS53KIND111030_C_KWIN_20261111103019_000800-3-ZFPINDIN.txt"
-    for path in (met / name_at, met / name_before, old.emwin / "Text" / text_at,
-                 old.emwin / "Text" / text_before):
+    for path in (
+        met / name_at,
+        met / name_before,
+        old.emwin / "Text" / text_at,
+        old.emwin / "Text" / text_before,
+    ):
         path.write_bytes(b"x")
     sel = select(old)
     assert "IMAGES/GOES-19/Full Disk/2026-11-11_10-30-19" in sel.scans
@@ -143,7 +147,9 @@ def test_receiver_down_keeps_the_period_before_the_newest_scan(old):
 
 
 def test_future_dated_scan_is_capped_by_the_clock(old):
-    write_png(old.scan("GOES-19", "Full Disk", "2027-12-11_10-00-20") / "G19_13_20271211T100020Z.png")
+    write_png(
+        old.scan("GOES-19", "Full Disk", "2027-12-11_10-00-20") / "G19_13_20271211T100020Z.png"
+    )
     sel = select(old)
     assert sel.reference.timestamp() == RETAIN_NOW
     assert sel.cutoff_iso == "2026-11-11T12:00:00Z"
@@ -151,7 +157,7 @@ def test_future_dated_scan_is_capped_by_the_clock(old):
 
 def test_only_images_scans_set_the_reference(old):
     # L2 has a later scan (10:40:20) than IMAGES (10:30:20): it does not count.
-    assert select(old).reference == datetime(2026, 12, 11, 10, 30, 20, tzinfo=timezone.utc)
+    assert select(old).reference == datetime(2026, 12, 11, 10, 30, 20, tzinfo=UTC)
 
 
 def test_images_unlistable_selects_nothing(old):
@@ -193,8 +199,12 @@ def test_unrecognized_entries_are_not_selected(old):
         (d / "20261101120000-old.json").write_text("{}")
         set_mtime(d / "20261101120000-old.json", LONG_AGO)
         set_mtime(d, LONG_AGO)
-    for path in (junk, junk / "G19_13_20261211T100020Z.png", old.images / "abc.lrit.gif",
-                 old.root / "EMWIN/NWS/notes.bin"):
+    for path in (
+        junk,
+        junk / "G19_13_20261211T100020Z.png",
+        old.images / "abc.lrit.gif",
+        old.root / "EMWIN/NWS/notes.bin",
+    ):
         set_mtime(path, LONG_AGO)
     sel = select(old)
     selected = set(sel.scans) | rels(sel) | {d.relpath for d in sel.empty_dirs}
@@ -254,8 +264,13 @@ def test_stale_empty_directories(old):
     emwin_empty.mkdir()
     junk_empty = old.images / "GOES-19" / "Full Disk" / "empty-junk"
     junk_empty.mkdir()
-    for path in (goes18_l2, old.images / "Unknown", emwin_empty, junk_empty,
-                 old.images / "GOES-19" / "Mesoscale 1"):  # old mtime but not empty
+    for path in (
+        goes18_l2,
+        old.images / "Unknown",
+        emwin_empty,
+        junk_empty,
+        old.images / "GOES-19" / "Mesoscale 1",
+    ):  # old mtime but not empty
         set_mtime(path, LONG_AGO)
     set_mtime(recent, RETAIN_NOW)
     for root in (old.images, old.root / "L2", old.emwin):
@@ -270,7 +285,10 @@ def test_stale_empty_directories(old):
     }
     sector = found["L2/GOES-18/Full Disk"]
     assert (sector.kind, sector.root, sector.satellite, sector.sector) == (
-        "sector", "L2", "GOES-18", "Full Disk",
+        "sector",
+        "L2",
+        "GOES-18",
+        "Full Disk",
     )
     assert found["IMAGES/Unknown"].kind == "other"
     assert found["EMWIN/Himawari"].kind == "emwin"

@@ -40,8 +40,9 @@ def write_truncated_png(path: Path, mtime: float = OLD_MTIME) -> Path:
     return path
 
 
-def write_image(path: Path, fmt: str, mode: str, color, size=(64, 64), mtime: float = OLD_MTIME,
-                **save) -> Path:
+def write_image(
+    path: Path, fmt: str, mode: str, color, size=(64, 64), mtime: float = OLD_MTIME, **save
+) -> Path:
     """Write a small image in ``fmt`` (GIF, JPEG, PNG) and set its mtime."""
     path.parent.mkdir(parents=True, exist_ok=True)
     im = Image.new(mode, size, color)
