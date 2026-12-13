@@ -234,7 +234,8 @@ EMWIN_FILE_RE = re.compile(
     r"^Z_[A-Z0-9]{6}[A-Z]{4}\d{6}_C_KWIN_(\d{14})_(\d{6})-\d-([A-Z0-9]+)\.(GIF|JPG|PNG)$"
 )
 # Text bulletins: EMWIN/Text/<X>_<...>_C_KWIN_<YYYYMMDDhhmmss>_<seq>-<prio>-<ID>.txt or .TXT.
-# Most start with A_, a few with Z_. They are never indexed; retention expires them by name.
+# Most start with A_, a few with Z_. Retention expires every one of them by name with this
+# loose pattern; the readable ones are indexed through EMWIN_TEXT_FILE_RE further down.
 EMWIN_TEXT_DIR = "Text"
 EMWIN_TEXT_RE = re.compile(r"^.+_C_KWIN_(\d{14})_.+\.(?:txt|TXT)$")
 LRIT_FILE_RE = re.compile(r"^(\d{14})-([A-Za-z0-9][A-Za-z0-9_]*)\.lrit\.gif$")
@@ -416,3 +417,376 @@ def parse_emwin_image_id(image_id: str) -> tuple[str, str] | None:
     if issued is None:
         return None
     return issued, m.group(2) or ""
+
+
+# ---------------------------------------------------------------- EMWIN text bulletins
+#
+# EMWIN/Text/<X>_<TTAAii><CCCC><DDHHMM>_C_KWIN_<YYYYMMDDhhmmss>_<seq>-<prio>-<PRODUCTID>.txt
+# The product ID is always 8 characters: type (3), issuing office (3), suffix (2). The suffix
+# is the state of the issuing office or centre, ``US`` for products with no state, or a
+# country-like code for foreign bulletins. Change add-emwin-text, design decisions 1 and 2.
+
+EMWIN_TEXT_FILE_RE = re.compile(
+    r"^[A-Z]_[A-Z0-9]{6}[A-Z0-9]{4}\d{6}(?:_[A-Z]{3})?_C_KWIN_(\d{14})_(\d{6})-\d-"
+    r"([A-Z0-9]{3})([A-Z0-9]{3})([A-Z0-9]{2})\.(?:txt|TXT)$"
+)
+EMWIN_TEXT_MAX_BYTES = 1024 * 1024
+EMWIN_TEXT_HEADLINE_MAX = 200
+
+# Subjects in catalog display order.
+EMWIN_TEXT_SUBJECTS = (
+    "Watches, warnings & advisories",
+    "Forecasts",
+    "Marine",
+    "Reports & statements",
+    "National",
+)
+_WARN, _FCST, _MARINE, _REPORT, NATIONAL_SUBJECT = EMWIN_TEXT_SUBJECTS
+
+# Product type -> (display name, subject, has a usable ``...HEADLINE...`` line).
+# Tabular products (PFM, AFM, SFT, FWF, RFD, SMF, RWR, CLI, CF6) and data are left out on
+# purpose. A type that is not here is never indexed.
+EMWIN_TEXT_TYPES: dict[str, tuple[str, str, bool]] = {
+    "TOR": ("Tornado Warning", _WARN, False),
+    "SVR": ("Severe Thunderstorm Warning", _WARN, False),
+    "SVS": ("Severe Weather Statement", _WARN, True),
+    "FFW": ("Flash Flood Warning", _WARN, False),
+    "FFS": ("Flash Flood Statement", _WARN, False),
+    "FFA": ("Flood Watch", _WARN, False),
+    "FLW": ("Flood Warning", _WARN, False),
+    "FLS": ("Flood Statement", _WARN, True),
+    "WSW": ("Winter Weather Message", _WARN, True),
+    "NPW": ("Non-Precipitation Weather Message", _WARN, True),
+    "SPS": ("Special Weather Statement", _WARN, False),
+    "CFW": ("Coastal Hazard Message", _WARN, True),
+    "RFW": ("Red Flag Warning", _WARN, False),
+    "MWW": ("Marine Weather Message", _WARN, True),
+    "SMW": ("Special Marine Warning", _WARN, False),
+    "MWS": ("Marine Weather Statement", _WARN, False),
+    "SQW": ("Snow Squall Warning", _WARN, False),
+    "AWW": ("Airport Weather Warning", _WARN, False),
+    "LAE": ("Local Area Emergency", _WARN, False),
+    "HLS": ("Hurricane Local Statement", _WARN, False),
+    "SWO": ("Mesoscale Discussion", _WARN, True),
+    "ZFP": ("Zone Forecast", _FCST, False),
+    "AFD": ("Area Forecast Discussion", _FCST, False),
+    "HWO": ("Hazardous Weather Outlook", _FCST, False),
+    "NOW": ("Short Term Forecast", _FCST, False),
+    "SFP": ("State Forecast", _FCST, False),
+    "AFP": ("Area Forecast", _FCST, False),
+    "REC": ("Recreation Forecast", _FCST, False),
+    "TVL": ("Travel Forecast", _FCST, False),
+    "FWS": ("Spot Forecast", _FCST, False),
+    "CWF": ("Coastal Waters Forecast", _MARINE, False),
+    "NSH": ("Nearshore Marine Forecast", _MARINE, False),
+    "GLF": ("Open Lake Forecast", _MARINE, False),
+    "OFF": ("Offshore Waters Forecast", _MARINE, False),
+    "SRF": ("Surf Zone Forecast", _MARINE, False),
+    "ICE": ("Sea Ice Forecast", _MARINE, False),
+    "LSR": ("Local Storm Report", _REPORT, False),
+    "PNS": ("Public Information Statement", _REPORT, True),
+    "RER": ("Record Event Report", _REPORT, True),
+    "DGT": ("Drought Information Statement", _REPORT, False),
+    "ESF": ("Hydrologic Outlook", _REPORT, False),
+    "RWS": ("Regional Weather Summary", _REPORT, False),
+}
+
+# National products: full product ID -> display name. An ID here is national and nothing
+# else: it never takes the regional (type and suffix) path, whatever its suffix.
+EMWIN_TEXT_NATIONAL: dict[str, str] = {
+    "SWODY1US": "Day 1 Convective Outlook",
+    "SWODY2US": "Day 2 Convective Outlook",
+    "SWODY3US": "Day 3 Convective Outlook",
+    "SWOD48US": "Day 4-8 Convective Outlook",
+    "FWDDY1US": "Day 1 Fire Weather Outlook",
+    "FWDDY2US": "Day 2 Fire Weather Outlook",
+    "FWDD38US": "Day 3-8 Fire Weather Outlook",
+    "NWXQP2US": "Excessive Rainfall Discussion",
+    "NWXPREUS": "Preliminary Extended Forecast Discussion",
+    "NWXHSDUS": "Heavy Snow and Icing Discussion",
+    "PMDSPDMD": "Short Range Forecast Discussion",
+    "PMDEPDMD": "Extended Forecast Discussion",
+    "DAYDISUS": "Space Weather Forecast Discussion",
+    "DAYTDFUS": "Space Weather 3-Day Forecast",
+    "DAYDSFUS": "Daily Space Weather Summary and Forecast",
+    "HFFEP1US": "High Seas Forecast, East Pacific 1",
+    "HFFEP2US": "High Seas Forecast, East Pacific 2",
+    "HFFEPIUS": "High Seas Forecast, Central Pacific",
+    "HFFNP1US": "High Seas Forecast, North Pacific",
+    "HFFAT1US": "High Seas Forecast, Atlantic 1",
+    "HFFAT2US": "High Seas Forecast, Atlantic 2",
+}
+# National families: every ``<type>???US`` ID. The three middle characters are shown.
+EMWIN_TEXT_NATIONAL_FAMILIES: dict[str, str] = {
+    "ALT": "Space Weather Alert",
+    "TSU": "Tsunami Message",
+    "TIB": "Tsunami Information Statement",
+}
+
+_STATES = frozenset(
+    [
+        "AL",
+        "AK",
+        "AZ",
+        "AR",
+        "CA",
+        "CO",
+        "CT",
+        "DE",
+        "FL",
+        "GA",
+        "HI",
+        "ID",
+        "IL",
+        "IN",
+        "IA",
+        "KS",
+        "KY",
+        "LA",
+        "ME",
+        "MD",
+        "MA",
+        "MI",
+        "MN",
+        "MS",
+        "MO",
+        "MT",
+        "NE",
+        "NV",
+        "NH",
+        "NJ",
+        "NM",
+        "NY",
+        "NC",
+        "ND",
+        "OH",
+        "OK",
+        "OR",
+        "PA",
+        "RI",
+        "SC",
+        "SD",
+        "TN",
+        "TX",
+        "UT",
+        "VT",
+        "VA",
+        "WA",
+        "WV",
+        "WI",
+        "WY",
+        "DC",
+        "PR",
+        "GU",
+        "AS",
+        "VI",
+        "MP",
+    ]
+)
+# Suffixes a regional bulletin may carry. Anything else is foreign and never indexed.
+EMWIN_TEXT_US_SUFFIXES = _STATES | {"US"}
+# Zone-code prefixes that make sense as a region: states and territories, plus marine areas
+# (and the Micronesian states Guam's office writes for). Only used to warn about a typo.
+EMWIN_TEXT_REGION_PREFIXES = _STATES | frozenset(
+    [
+        "AM",
+        "AN",
+        "GM",
+        "LC",
+        "LE",
+        "LH",
+        "LM",
+        "LO",
+        "LS",
+        "PH",
+        "PK",
+        "PM",
+        "PS",
+        "PZ",
+        "SL",
+        "FM",
+        "MH",
+        "PW",
+    ]
+)
+# NAVTEX forecasts: a catalogued type with no zone codes and no state, so never showable.
+_TEXT_EXCLUDED_RE = re.compile(r"^OFFN\d\dUS$")
+_HEADLINE_TYPES = frozenset(t for t, v in EMWIN_TEXT_TYPES.items() if v[2])
+# Types the walk's pre-check lets through to the full name parse.
+_TEXT_WANTED_TYPES = (
+    frozenset(EMWIN_TEXT_TYPES)
+    | frozenset(pid[:3] for pid in EMWIN_TEXT_NATIONAL)
+    | frozenset(EMWIN_TEXT_NATIONAL_FAMILIES)
+)
+
+# Zone (UGC) lines: ``NCZ033-048>050-110400-``. A line starts with a code, may change state
+# partway (``KSZ073-097-MOZ055>058-``) and may run over several lines, ending with DDHHMM-.
+# Every line of one is unindented, made only of zone characters and ends with ``-``. That
+# keeps out the advisory list at the end of a forecast discussion, whose indented lines
+# (``     GAZ132>136-149-364.``) would otherwise make the discussion look zoned.
+_UGC_START_RE = re.compile(r"^[A-Z]{2}[CZ](?:\d{3}|ALL)[->](?:[A-Z0-9>\-]*-)?$")
+_UGC_CONT_RE = re.compile(r"^[A-Z0-9>\-]+-$")
+_UGC_END_RE = re.compile(r"\d{6}-$")
+_UGC_CODE_RE = re.compile(r"([A-Z]{2})[CZ](?=\d{3}|ALL)")
+# Controls (C0, C1) and the characters that reorder or hide text (bidi marks, overrides).
+_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
+_HEADLINE_MAX_LINES = 8
+
+
+@dataclass(frozen=True)
+class TextName:
+    product_id: str  # 8 characters
+    type: str
+    office: str
+    suffix: str
+    issued_iso: str  # ISO UTC, from the KWIN timestamp
+    seq: str  # 6 digits
+
+
+@dataclass(frozen=True)
+class TextProduct:
+    key: str  # URL key: the product ID in lower case
+    name: str  # display name
+    subject: str
+    office: str
+    type: str
+    national: bool
+
+
+def parse_emwin_text_file(filename: str) -> TextName | None:
+    """Parse a bulletin name of any type, or None if it does not match SatDump's form."""
+    m = EMWIN_TEXT_FILE_RE.match(filename)
+    if not m:
+        return None
+    issued = _iso_from_14(m.group(1))
+    if issued is None:
+        return None
+    type_, office, suffix = m.group(3), m.group(4), m.group(5)
+    return TextName(type_ + office + suffix, type_, office, suffix, issued, m.group(2))
+
+
+def emwin_text_is_national(product_id: str) -> bool:
+    return product_id in EMWIN_TEXT_NATIONAL or (
+        product_id[:3] in EMWIN_TEXT_NATIONAL_FAMILIES and product_id[6:] == "US"
+    )
+
+
+def emwin_text_product(product_id: str) -> TextProduct | None:
+    """Catalog entry of a product ID, or None when its bulletins are not indexed.
+
+    Never depends on settings: a national product is wanted while national products are
+    switched off (and stored hidden), so the delete guard never sees it as missing.
+    """
+    if len(product_id) != 8:
+        return None
+    type_, office, suffix = product_id[:3], product_id[3:6], product_id[6:]
+    key = product_id.lower()
+    name = EMWIN_TEXT_NATIONAL.get(product_id)
+    if name is not None:
+        return TextProduct(key, name, NATIONAL_SUBJECT, office, type_, True)
+    if emwin_text_is_national(product_id):
+        family = EMWIN_TEXT_NATIONAL_FAMILIES[type_]
+        return TextProduct(key, f"{family} ({office})", NATIONAL_SUBJECT, office, type_, True)
+    entry = EMWIN_TEXT_TYPES.get(type_)
+    if entry is None or suffix not in EMWIN_TEXT_US_SUFFIXES:
+        return None
+    if _TEXT_EXCLUDED_RE.match(product_id):
+        return None
+    return TextProduct(key, f"{entry[0]} ({office})", entry[1], office, type_, False)
+
+
+def emwin_text_wanted(filename: str) -> TextName | None:
+    """The parsed name of a bulletin that is indexed, or None for every other file.
+
+    Called for every name in ``EMWIN/Text/`` on every pass, so the type is checked with a
+    slice and a set lookup before the regular expression runs.
+    """
+    if filename[filename.rfind("-") + 1 :][:3] not in _TEXT_WANTED_TYPES:
+        return None
+    name = parse_emwin_text_file(filename)
+    if name is None or emwin_text_product(name.product_id) is None:
+        return None
+    return name
+
+
+def emwin_text_census_type(filename: str) -> str | None:
+    """Type of a bulletin name with a US suffix, without a full parse (for the startup log)."""
+    i = filename.rfind("-")
+    pid = filename[i + 1 : i + 9]
+    if i < 0 or len(pid) != 8 or filename[i + 9 : i + 10] != "." or not pid.isalnum():
+        return None
+    return pid[:3] if pid[6:] in EMWIN_TEXT_US_SUFFIXES else None
+
+
+def decode_emwin_text(raw: bytes) -> str:
+    """Bulletin bytes as text: UTF-8 (Latin-1 if that fails), ``\\n`` line ends, no controls."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = raw.decode("latin-1")
+    text = text.replace("\r\r\n", "\n").replace("\r\n", "\n").replace("\r", "")
+    return _CONTROL_RE.sub("", text)
+
+
+def emwin_text_prefixes(body: str) -> tuple[str, ...]:
+    """Sorted zone-code prefixes (``("KS", "MO")``) found in the zone lines of a decoded body.
+
+    Codes in running text do not count: only an unindented line of zone characters that
+    starts with a code, and the lines that continue it up to the one ending in the six-digit
+    expiry time.
+    """
+    found: set[str] = set()
+    in_zone_line = False
+    for raw_line in body.split("\n"):
+        line = raw_line.rstrip()
+        if _UGC_START_RE.match(line) or (in_zone_line and _UGC_CONT_RE.match(line)):
+            found.update(_UGC_CODE_RE.findall(line))
+            in_zone_line = not _UGC_END_RE.search(line)
+        else:
+            in_zone_line = False
+    return tuple(sorted(found))
+
+
+def emwin_text_headline(type_: str, body: str) -> str | None:
+    """The bulletin's ``...HEADLINE...`` for types whose headline is usable, else None.
+
+    The first line or run of lines that starts and ends with ``...``, joined into one line
+    without the dots and cut to ``EMWIN_TEXT_HEADLINE_MAX`` characters. A run of one word is
+    a section label, not a headline, and is passed over.
+    """
+    if type_ not in _HEADLINE_TYPES:
+        return None
+    lines = [ln.strip() for ln in body.split("\n")]
+    for i, first in enumerate(lines):
+        if not first.startswith("...") or len(first) <= 3:
+            continue
+        run: list[str] = []
+        for line in lines[i : i + _HEADLINE_MAX_LINES]:
+            if not line:
+                break
+            run.append(line)
+            if line.endswith("...") and (len(run) > 1 or len(line) > 6):
+                text = " ".join(" ".join(run).strip(". ").split())
+                if " " not in text:
+                    break  # one word is a section label (``...DISCUSSION...``): keep looking
+                return text[:EMWIN_TEXT_HEADLINE_MAX]
+    return None
+
+
+def emwin_text_visible(
+    product_id: str, prefixes: tuple[str, ...] | list[str], regions: frozenset[str], national: bool
+) -> bool:
+    """Whether a read bulletin is shown under the given settings (spec: Region filter)."""
+    if emwin_text_is_national(product_id):
+        return national and not prefixes
+    if emwin_text_product(product_id) is None:
+        return False
+    if prefixes:
+        return any(p in regions for p in prefixes)
+    return product_id[6:] in regions
+
+
+def parse_emwin_text_id(bulletin_id: str) -> tuple[str, str] | None:
+    """``(issued_iso, seq)`` from a bulletin's URL ID; the sequence number is required."""
+    ident = parse_emwin_image_id(bulletin_id)
+    return ident if ident and ident[1] else None

@@ -168,7 +168,8 @@ def test_prune_removes_expired_sources_rows_and_derivatives(old, cfg, caplog):
     summary = [r.getMessage() for r in caplog.records if r.getMessage().startswith("prune:")]
     assert summary == [
         "prune: cutoff=2026-11-11T10:30:20Z removed scan_dirs=4 (files=8) flat_files=4 "
-        "empty_dirs=0 | index products=5 emwin_images=3 derivatives=16 | failed=0 | complete"
+        "empty_dirs=0 | index products=5 emwin_images=3 emwin_text=1 derivatives=16 | failed=0 | "
+        "complete"
     ]
     # The walk after a prune has nothing to remove and nothing for the guard to judge.
     stats = ing.walk_and_index()

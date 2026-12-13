@@ -29,6 +29,8 @@ All settings are environment variables with the `SATDS_` prefix.
 | `SATDS_DEFAULT_PRODUCTS` | `abi-false-color,band-13,band-2` | Product keys, in fallback order, shown on the overview. |
 | `SATDS_DELETE_GUARD_FRACTION` | `0.1` | Skip removals in a pass that would remove more than this fraction of indexed products. |
 | `SATDS_RETENTION_DAYS` | `unset` | Days of SatDump output to keep, from 1 to 36500. When unset or empty, nothing is ever deleted. See [Retention](#retention). |
+| `SATDS_EMWIN_TEXT_REGIONS` | `unset` | Regions whose EMWIN text bulletins are shown: two-letter codes, comma separated, such as `GA,TN,AM`. US states and marine areas. When unset or empty, no regional bulletin is shown. See [EMWIN text bulletins](#emwin-text-bulletins). |
+| `SATDS_EMWIN_TEXT_NATIONAL` | `True` | Show national text products (convective and fire weather outlooks, national forecast discussions, space weather, tsunami messages, high seas forecasts). With this off and no regions set, `EMWIN/Text/` is not indexed at all. |
 | `SATDS_HEALTH_STALE_PASSES` | `8` | Ingest is unhealthy if no pass has completed within this many poll intervals. |
 | `SATDS_STALE_MINUTES_FULL_DISK` | `90` | A Full Disk feed is stale after this many minutes without a new file. |
 | `SATDS_STALE_MINUTES_MESOSCALE` | `45` | A Mesoscale feed is stale after this many minutes without a new file. |
@@ -45,6 +47,8 @@ URLs name the product first and the scan time last. `{key}` is a product key suc
 
 EMWIN images and the LRIT charts have their own section under `/emwin/`, with no satellite or sector. Their `{key}` is a product key such as `radallak`, `imgfnt` or `lrit-pac24`. An EMWIN image `{id}` is the issue time plus the 6-digit EMWIN sequence number, as in `20261120T211529Z-002141`, because two different images of one product can share an issue time. An LRIT chart `{id}` is the time alone, as in `20261120T120000Z`.
 
+EMWIN text bulletins are under `/emwin/text/`. Their `{key}` is the 8-character product ID in lower case, such as `afdffcga` (type, office, state), and a bulletin `{id}` is always the issue time plus the sequence number.
+
 | Route | Returns |
 |---|---|
 | `GET /` | Latest image of each satellite/sector's default product. Refreshes every 60 s. |
@@ -60,6 +64,10 @@ EMWIN images and the LRIT charts have their own section under `/emwin/`, with no
 | `GET /emwin/{key}/loop/` | Animated loop of an EMWIN product, as for imagery. Query: `frames=1..48`, `end={id}`. |
 | `GET /img/emwin/{key}/{id}/{thumb,display}.{version}.webp` | EMWIN derivative image; caching and redirects as for imagery. |
 | `GET /img/emwin/{key}/{id}/original.{version}.{gif,jpg,png}` | Original EMWIN or LRIT file, byte-identical, with its own extension. Cached for one day. |
+| `GET /emwin/text/` | EMWIN text products that have a bulletin for the configured regions, grouped by subject (Watches, warnings & advisories, Forecasts, Marine, Reports & statements, National), each with its newest bulletin. |
+| `GET /emwin/text/{key}/` | One text product's bulletins, newest first. Query: `date=YYYY-MM-DD`, `page=N`. |
+| `GET /emwin/text/{key}/{id}/` | One bulletin as fixed-width text, with older and newer links. |
+| `GET /emwin/text/{key}/{id}/original.txt` | The bulletin's source file, byte-identical, as `text/plain`. Cached for one day. |
 | `GET /api/latest` | JSON: latest default-product image per satellite/sector. |
 | `GET /api/{sat}/{sector}/products` | JSON: the sector's products, each with its newest image. |
 | `GET /api/{sat}/{sector}/products/{key}` | JSON: one product's images, paginated. Same query parameters as the history page. |
@@ -68,6 +76,8 @@ EMWIN images and the LRIT charts have their own section under `/emwin/`, with no
 | `GET /api/emwin/products` | JSON: EMWIN products with subject, display name and newest image. |
 | `GET /api/emwin/products/{key}` | JSON: one EMWIN product's images, paginated. Same query parameters as its history page. |
 | `GET /api/emwin/products/{key}/loop` | JSON: loop frames of one EMWIN product, in the same shape. Query: `frames=1..48`, `end={id}`. |
+| `GET /api/emwin/text/products` | JSON: text products with subject, display name, type, office and newest bulletin. |
+| `GET /api/emwin/text/products/{key}` | JSON: one text product's bulletins, paginated. Same query parameters as its history page. |
 | `GET /api/status` | JSON: receiver lock state, SNR, BER, and last-received time and stale flag per satellite/sector. |
 | `GET /partials/overview`, `GET /partials/status` | HTML fragments used for auto-refresh. |
 | `GET /healthz` | `200` when the index database can be read, otherwise `503`. |
@@ -128,6 +138,45 @@ docker compose run --rm -e SATDS_DELETE_GUARD_FRACTION=1 ingest ingest --once
 docker compose start ingest
 ```
 
+### EMWIN text bulletins
+
+SatDump saves about 24,000 EMWIN text bulletins a day to `EMWIN/Text/`. The site shows the readable ones (forecasts, discussions, watches and warnings, statements and reports) for the regions you choose, under `/emwin/text/`. Coded data, tabular products and foreign bulletins are never shown.
+
+```sh
+SATDS_EMWIN_TEXT_REGIONS=GA,TN
+```
+
+A region is the two-letter prefix of a zone code. A bulletin is shown when:
+
+- its zone lines (such as `GAZ033-048>050-121200-`) name a zone or county in one of your regions, whichever office issued it; or
+- it has no zone lines, and the state at the end of its product ID is one of your regions. The product ID is the last part of the file name, as in `AFDFFCGA`. That state is the issuing office's, which matters in two cases below.
+
+**States served from a neighbouring state.** These have no office of their own, so list the office's state as well to get its bulletins without zone lines (forecast discussions, mainly):
+
+| State | Offices and their states |
+|---|---|
+| Connecticut | `BOX` (`MA`), `OKX` (`NY`), `ALY` (`NY`) |
+| Delaware | `PHI` (`PA`) |
+| District of Columbia | `LWX` (`MD`) |
+| New Hampshire | `GYX` (`ME`) |
+| New Jersey | `PHI` (`PA`), `OKX` (`NY`) |
+| Rhode Island | `BOX` (`MA`) |
+
+**Marine forecasts.** Coastal, nearshore and offshore forecasts carry marine zone codes, not state ones, so a coastal state needs its marine area listed too (`SATDS_EMWIN_TEXT_REGIONS=FL,AM,GM`):
+
+| Prefix | Area |
+|---|---|
+| `AM`, `AN` | Atlantic south and north of Cape Hatteras |
+| `GM` | Gulf |
+| `PZ`, `PK`, `PH`, `PM`, `PS` | Pacific: West Coast, Alaska, Hawaii, Marianas, Samoa |
+| `LS`, `LM`, `LH`, `LC`, `LE`, `LO`, `SL` | Lakes Superior, Michigan, Huron, St. Clair, Erie, Ontario and the St. Lawrence |
+
+`US` is not a region: national products have their own switch, `SATDS_EMWIN_TEXT_NATIONAL`. A code that is not a known state or marine area is accepted, and ingest logs a warning in case it is a typo.
+
+Every bulletin of a shown type is read once when it arrives, whatever the regions are, and the zone prefixes found are kept in the index. So changing either setting and restarting ingest shows or hides the bulletins already received; nothing is read again. Bulletins are served straight from SatDump's files and expire with [retention](#retention).
+
+A warning's page shows the bulletin as issued. Nothing marks a warning that has since expired or been cancelled, so check the issue time.
+
 ### Retention
 
 SatDump never deletes its output, so the archive grows until the disk is full (about 6 GB a day on the reference station). Set `SATDS_RETENTION_DAYS` in `.env` to have ingest delete what is older:
@@ -155,7 +204,7 @@ How age is measured:
 The first prune runs on the first pass after you enable it, and the next one 24 hours after that one finished. A pass deletes at most 50 scan directories and 20,000 files, so a large backlog is spread over consecutive passes while new images keep being indexed. Each pass that deletes something logs a line like:
 
 ```
-prune: cutoff=2026-11-14T16:00:21Z removed scan_dirs=50 (files=412) flat_files=0 empty_dirs=0 | index products=398 emwin_images=0 derivatives=796 | failed=0 | more remains
+prune: cutoff=2026-11-14T16:00:21Z removed scan_dirs=50 (files=412) flat_files=0 empty_dirs=0 | index products=398 emwin_images=0 emwin_text=0 derivatives=796 | failed=0 | more remains
 ```
 
 An entry that can't be deleted is named in a warning, stays in the index, and is tried again the next day.

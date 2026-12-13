@@ -104,3 +104,59 @@ def test_retention_needs_a_writable_data_dir_for_ingest_only(tmp_path):
         validate_settings(_settings(tmp_path), role="ingest")
     finally:
         s.data_dir.chmod(0o700)
+
+
+# ---------------------------------------------------------------- EMWIN text settings
+
+
+def test_text_settings_defaults(monkeypatch):
+    s = Settings()
+    assert s.emwin_text_region_set == frozenset()
+    assert s.emwin_text_national is True
+    assert s.emwin_text_enabled is True
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_REGIONS", "")
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_NATIONAL", "")
+    s = Settings()
+    assert s.emwin_text_region_set == frozenset()
+    assert s.emwin_text_national is True
+
+
+def test_text_regions_parsed(monkeypatch):
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_REGIONS", "in, OH,lm")
+    assert Settings().emwin_text_region_set == {"IN", "OH", "LM"}
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_REGIONS", "IN,,OH,")
+    assert Settings().emwin_text_region_set == {"IN", "OH"}
+
+
+def test_text_national_off(monkeypatch):
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_NATIONAL", "false")
+    s = Settings()
+    assert s.emwin_text_national is False
+    assert s.emwin_text_enabled is False
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_REGIONS", "IN")
+    assert Settings().emwin_text_enabled is True
+
+
+def _text_settings(tmp_path, regions):
+    s = _settings(tmp_path, emwin_text_regions=regions)
+    (s.data_dir / "IMAGES").mkdir(exist_ok=True)
+    return s
+
+
+@pytest.mark.parametrize("value", ["IN,Ohio", "IN,4X", "I", "IN;OH"])
+def test_malformed_text_region(tmp_path, value):
+    s = _text_settings(tmp_path, value)
+    for role in ("web", "ingest"):
+        with pytest.raises(ConfigError, match="SATDS_EMWIN_TEXT_REGIONS"):
+            validate_settings(s, role=role)
+
+
+def test_us_is_not_a_text_region(tmp_path):
+    s = _text_settings(tmp_path, "IN,us")
+    with pytest.raises(ConfigError, match="SATDS_EMWIN_TEXT_REGIONS.*SATDS_EMWIN_TEXT_NATIONAL"):
+        validate_settings(s, role="ingest")
+
+
+def test_well_formed_text_regions_pass(tmp_path):
+    validate_settings(_text_settings(tmp_path, "IN,OH,LM,,"), role="ingest")
+    validate_settings(_text_settings(tmp_path, "IN,IM"), role="ingest")  # a typo only warns

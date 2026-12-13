@@ -46,3 +46,30 @@ def test_static_url_is_versioned_by_content():
     assert (
         urls.static_url("loop.js") == f"/static/loop.js?v={hashlib.sha256(data).hexdigest()[:12]}"
     )
+
+
+TEXT = {"key": "zfpindin", "issued_time": "2026-12-11T11:14:53Z", "seq": "428726"}
+
+
+def test_emwin_text_urls():
+    assert urls.emwin_text_catalog_url() == "/emwin/text/"
+    assert urls.emwin_text_product_url(TEXT) == "/emwin/text/zfpindin/"
+    assert urls.emwin_text_product_url(TEXT, date="2026-12-11", page=2) == (
+        "/emwin/text/zfpindin/?date=2026-12-11&page=2"
+    )
+    assert urls.emwin_text_page_url(TEXT) == "/emwin/text/zfpindin/20261211T111453Z-428726/"
+    assert urls.emwin_text_original_url(TEXT) == (
+        "/emwin/text/zfpindin/20261211T111453Z-428726/original.txt"
+    )
+    assert urls.emwin_text_api_products_url() == "/api/emwin/text/products"
+    assert urls.emwin_text_api_product_url(TEXT, date="2026-12-11") == (
+        "/api/emwin/text/products/zfpindin?date=2026-12-11"
+    )
+
+
+def test_text_id_round_trips_and_requires_the_sequence():
+    assert urls.text_id(TEXT) == "20261211T111453Z-428726"
+    assert urls.parse_text_id(urls.text_id(TEXT)) == ("2026-12-11T11:14:53Z", "428726")
+    assert urls.parse_text_id("20261211T111453Z") is None  # the LRIT form: no sequence
+    assert urls.parse_text_id("not-a-time") is None
+    assert urls.parse_text_id("20261311T111453Z-428726") is None

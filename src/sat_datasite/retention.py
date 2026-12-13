@@ -27,6 +27,7 @@ from .naming import (
     EMWIN_TEXT_DIR,
     ROOT_PARSERS,
     emwin_text_stamp,
+    emwin_text_wanted,
     format_iso,
     is_satellite_dir,
     is_sector_dir,
@@ -44,7 +45,9 @@ IMAGES_ROOT = "IMAGES"
 @dataclass(frozen=True)
 class ExpiredFile:
     relpath: str
-    indexed: bool  # True for EMWIN images and LRIT charts (``emwin_images`` rows)
+    # Index table that may hold a row for it: ``emwin_images`` (EMWIN images, LRIT charts),
+    # ``emwin_text`` (bulletins whose name is indexed) or None. Decided from the name alone.
+    table: str | None
 
 
 @dataclass(frozen=True)
@@ -164,7 +167,9 @@ def select_expired(data_dir: Path, now: float, retention_days: float) -> Selecti
     cutoff_stamp = sel.cutoff.strftime("%Y%m%d%H%M%S")
 
     sel.scans = [rel for start, rel in sorted(scans) if start < sel.cutoff]
-    files = [(iso, rel, True) for iso, rel in lrit if iso < cutoff_iso]
+    files: list[tuple[str, str, str | None]] = [
+        (iso, rel, "emwin_images") for iso, rel in lrit if iso < cutoff_iso
+    ]
 
     emwin = data_dir / EMWIN_ROOT
     folders = _list(str(emwin)) if _real_dir(emwin) else None
@@ -190,8 +195,13 @@ def select_expired(data_dir: Path, now: float, retention_days: float) -> Selecti
                 iso = name.issued_iso if name is not None else None
             if iso is None or iso >= cutoff_iso or _is_real_dir(entry):
                 continue
-            files.append((iso, f"{dir_rel}/{entry.name}", not text))
-    sel.files = [ExpiredFile(rel, indexed) for _iso, rel, indexed in sorted(files)]
+            if not text:
+                table = "emwin_images"
+            else:
+                # Only the expired minority gets here, so the full name parse is affordable.
+                table = "emwin_text" if emwin_text_wanted(entry.name) else None
+            files.append((iso, f"{dir_rel}/{entry.name}", table))
+    sel.files = [ExpiredFile(rel, table) for _iso, rel, table in sorted(files, key=lambda f: f[:2])]
 
     cutoff_ts = sel.cutoff.timestamp()
     for d in empties:

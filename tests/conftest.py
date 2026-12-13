@@ -244,6 +244,226 @@ def add_old_data(t: DataTree) -> DataTree:
     return t
 
 
+# Text bulletin fixtures (change add-emwin-text). Bodies use the broadcast's CR CR LF line
+# ends. Every file is dated 2026-12-11 and gets OLD_MTIME, so it is settled at NOW and inside
+# any retention period the other fixtures use.
+TEXT_DIR = "EMWIN/Text"
+
+
+def text_name(product_id: str, seq: str, stamp: str = "20261211111453", ext: str = "txt") -> str:
+    return f"A_XXUS53KXXX{stamp[6:12]}_C_KWIN_{stamp}_{seq}-3-{product_id}.{ext}"
+
+
+def bulletin(*lines: str) -> bytes:
+    return "".join(line + "\r\r\n" for line in lines).encode()
+
+
+def write_bulletin(t: DataTree, name: str, body: bytes, mtime: float = OLD_MTIME) -> Path:
+    path = t.emwin / "Text" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(body)
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+# name constants: (product ID, sequence)
+TXT_ZFP = TEXT_NEW  # build_tree()'s own bulletin, rewritten with a real body
+TXT_AFD = text_name("AFDINDIN", "500010")
+TXT_HWO = text_name("HWOSGFMO", "500020")
+TXT_ESF = text_name("ESFSJTTX", "500030")
+TXT_SPS = text_name("SPSGSPSC", "500040")
+TXT_NSH = text_name("NSHGRBUS", "500050")
+TXT_CWF = text_name("CWFTAEFL", "500060")
+TXT_WSW = text_name("WSWMFROR", "500070")
+TXT_SWODY1 = text_name("SWODY1US", "500080")
+TXT_PMD = text_name("PMDSPDMD", "500090")
+TXT_MCD = text_name("SWOWKCUS", "500100")
+TXT_NPW_A = text_name("NPWINDIN", "500111", stamp="20261211084706")
+TXT_NPW_B = text_name("NPWINDIN", "500115", stamp="20261211084706")
+TXT_PNS = text_name("PNSINDIN", "500120")
+TXT_LSR = text_name("LSRINDIN", "500130")
+TXT_BIG = text_name("RERINDIN", "500140")
+TXT_LINK = text_name("WSWINDIN", "500150")
+TXT_UNWANTED = [
+    text_name(p, f"5002{i}0")
+    for i, p in enumerate(("NWXCANUS", "OFFN01US", "SPSWXXCN", "SAHOURLY", "PFMINDIN", "FWFPHIPA"))
+]
+# With regions=IN and national products on:
+TXT_READY_IN = {TXT_ZFP, TXT_AFD, TXT_NPW_A, TXT_NPW_B, TXT_PNS, TXT_LSR, TXT_SWODY1, TXT_PMD}
+TXT_HIDDEN_IN = {TXT_HWO, TXT_ESF, TXT_SPS, TXT_NSH, TXT_CWF, TXT_WSW, TXT_MCD}
+TXT_ERROR = {TXT_BIG, TXT_LINK}
+TXT_ROWS = len(TXT_READY_IN | TXT_HIDDEN_IN | TXT_ERROR)  # 17
+
+
+def add_text_bulletins(t: DataTree) -> DataTree:
+    """Add text bulletins to a build_tree() tree. Its image and product counts are unchanged.
+
+    17 wanted names (TXT_ROWS) and 6 that are never indexed (TXT_UNWANTED: a Canadian
+    discussion with a US suffix, a NAVTEX forecast, a Canadian statement, a data bulletin,
+    two tabular products). Of the wanted ones:
+
+      ZFPINDIN  zone ``INZ047``                  AFDINDIN  no zones, ``...New AVIATION...``
+      HWOSGFMO  ``KSZ...-MOZ...`` on one line    ESFSJTTX  zone line over two lines (TX, OK)
+      SPSGSPSC  only ``NCZ``                     NSHGRBUS  ``LMZ`` (marine)
+      CWFTAEFL  only ``GMZ``                     WSWMFROR  ``ORZ``, headline over two lines
+      SWODY1US  national, with a headline        PMDSPDMD  national with a state suffix
+      SWOWKCUS  ``LAZ000`` (zoned, US suffix)    NPWINDIN  two at one KWIN time (seq 500111/500115)
+      PNSINDIN  ``INZ``, markup in the body      LSRINDIN  no zones, bytes that are not UTF-8
+      RERINDIN  larger than 1 MiB (error)        WSWINDIN  symlink out of the data root (error)
+
+    With regions=IN and national on: 8 ready (TXT_READY_IN), 7 hidden (TXT_HIDDEN_IN),
+    2 error (TXT_ERROR).
+    """
+    w = lambda name, *lines: write_bulletin(t, name, bulletin(*lines))  # noqa: E731
+    w(
+        TXT_ZFP,
+        "FPUS53 KIND 111114",
+        "ZFPIND",
+        "",
+        "Zone Forecast Product for Indiana",
+        "National Weather Service Indianapolis IN",
+        "613 AM EST Fri Dec 11 2026",
+        "",
+        "INZ047-120400-",
+        "Marion-",
+        "Including the city of Indianapolis",
+        "",
+        ".TODAY...Sunny. Highs in the mid 40s.",
+        ".TONIGHT...Clear.       Lows  35.",
+        "$$",
+    )
+    w(
+        TXT_AFD,
+        "FXUS63 KIND 111114",
+        "AFDIND",
+        "",
+        "Area Forecast Discussion",
+        "National Weather Service Indianapolis IN",
+        "",
+        "...New AVIATION...",
+        "",
+        ".KEY MESSAGES...",
+        "- Dry today.",
+    )
+    w(
+        TXT_HWO,
+        "FLUS43 KSGF 111114",
+        "HWOSGF",
+        "",
+        "Hazardous Weather Outlook",
+        "KSZ073-097-101-MOZ055>058-066>071-121200-",
+        "Bourbon-Crawford-Cherokee-Benton-",
+        "",
+        "No hazardous weather is expected.",
+    )
+    w(
+        TXT_ESF,
+        "FGUS74 KSJT 111114",
+        "ESFSJT",
+        "TXC049-081-083-095-151-235-253-267-281-307-319-327-333-399-",
+        "OKC441-451-102100-",
+        "",
+        "Hydrologic Outlook",
+    )
+    w(
+        TXT_SPS,
+        "WWUS82 KGSP 111114",
+        "SPSGSP",
+        "",
+        "Special Weather Statement",
+        "NCZ033-048>050-052-053-059-110400-",
+        "Avery-Madison-",
+        "",
+        "...LIGHT SNOWFALL ACCUMULATION TONIGHT...",
+    )
+    w(
+        TXT_NSH,
+        "FZUS53 KGRB 111114",
+        "NSHGRB",
+        "",
+        "Nearshore Marine Forecast",
+        "LMZ521-522-541>543-121000-",
+        ".TODAY...West wind 10 to 15 kts.",
+    )
+    w(
+        TXT_CWF,
+        "FZUS52 KTAE 111114",
+        "CWFTAE",
+        "",
+        "Coastal Waters Forecast",
+        "GMZ730-750-755-121000-",
+        ".TODAY...East winds 10 knots.",
+    )
+    w(
+        TXT_WSW,
+        "WWUS46 KMFR 110847",
+        "WSWMFR",
+        "",
+        "URGENT - WINTER WEATHER MESSAGE",
+        "ORZ027-028-112100-",
+        "/O.EXT.KMFR.WW.Y.0014.000000T0000Z-261211T2100Z/",
+        "",
+        "...WINTER WEATHER ADVISORY NOW IN EFFECT UNTIL 1 PM PST THIS",
+        "AFTERNOON...",
+        "",
+        "* WHAT...Snow.",
+    )
+    w(
+        TXT_SWODY1,
+        "ACUS01 KWNS 111114",
+        "SWODY1",
+        "SPC AC 111114",
+        "",
+        "Day 1 Convective Outlook",
+        "",
+        "...NO SEVERE THUNDERSTORM AREAS FORECAST...",
+        "",
+        "...SUMMARY...",
+        "Severe thunderstorms are not expected.",
+    )
+    w(TXT_PMD, "FXUS01 KWBC 111114", "PMDSPD", "", "Short Range Forecast Discussion", "Quiet.")
+    w(
+        TXT_MCD,
+        "ACUS11 KWNS 111114",
+        "SWOMCD",
+        "SPC MCD 130042",
+        "LAZ000-130245-",
+        "",
+        "Mesoscale Discussion 2301",
+    )
+    for name, zone in ((TXT_NPW_A, "INZ047"), (TXT_NPW_B, "INZ048")):
+        w(
+            name,
+            "WWUS73 KIND 110847",
+            "NPWIND",
+            "",
+            f"{zone}-112100-",
+            "",
+            f"...WIND ADVISORY IN EFFECT FOR {zone}...",
+        )
+    w(
+        TXT_PNS,
+        "NOUS43 KIND 111114",
+        "PNSIND",
+        "INZ047-120400-",
+        "",
+        "Public Information Statement",
+        "<script>alert(1)</script> & <b>bold</b>",
+    )
+    write_bulletin(
+        t, TXT_LSR, bulletin("NWUS53 KIND 111114", "LSRIND", "") + b"Caf\xe9 damage \xff\r\r\n"
+    )
+    write_bulletin(t, TXT_BIG, bulletin("SXUS73 KIND 111114", "RERIND") + b"x" * (1024 * 1024 + 10))
+    secret = t.outside / "secret.txt"
+    secret.parent.mkdir(parents=True, exist_ok=True)
+    secret.write_bytes(bulletin("WWUS43 KIND 111114", "INZ047-120400-", "...SECRET..."))
+    os.utime(secret, (OLD_MTIME, OLD_MTIME))
+    (t.emwin / "Text" / TXT_LINK).symlink_to(secret)
+    for name in TXT_UNWANTED:
+        w(name, "XXXX00 KXXX 111114", "INZ047-120400-", "...NOT INDEXED...")
+    return t
+
+
 def snapshot(root: Path) -> dict[str, tuple]:
     """Every entry under ``root`` with its type, size and mtime, without following links."""
     out = {}

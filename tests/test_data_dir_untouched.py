@@ -3,12 +3,13 @@
 from fastapi.testclient import TestClient
 
 from sat_datasite.web.app import create_app
-from tests.conftest import NOW, snapshot
+from tests.conftest import NOW, add_text_bulletins, make_settings, snapshot
 from tests.test_readme import ROUTE_EXAMPLES
 from tests.test_web import FakeStatus, ingest
 
 
 def test_web_never_changes_the_data_directory(settings, tree):
+    add_text_bulletins(tree)
     ingest(settings)
     before = snapshot(tree.root)
     app = create_app(settings, status_client=FakeStatus(), clock=lambda: NOW)
@@ -27,4 +28,22 @@ def test_web_never_changes_the_data_directory(settings, tree):
 def test_ingest_without_retention_never_changes_the_data_directory(settings, tree):
     before = snapshot(tree.root)
     ingest(settings)
+    assert snapshot(tree.root) == before
+
+
+def test_text_ingest_and_pages_never_change_the_data_directory(tmp_path, tree):
+    """Reading bulletins (every wanted name, whatever the regions) and serving them."""
+    add_text_bulletins(tree)
+    settings = make_settings(tmp_path, tree.root, emwin_text_regions="IN")
+    before = snapshot(tree.root)
+    ingest(settings)
+    ingest(settings)  # a second start recomputes visibility
+    app = create_app(settings, status_client=FakeStatus(), clock=lambda: NOW)
+    with TestClient(app) as client:
+        products = client.get("/api/emwin/text/products").json()["products"]
+        assert products
+        for p in products:
+            assert client.get(p["history_url"]).status_code == 200
+            assert client.get(p["newest"]["page_url"]).status_code == 200
+            assert client.get(p["newest"]["original_url"]).status_code == 200
     assert snapshot(tree.root) == before

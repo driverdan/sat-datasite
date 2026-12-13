@@ -49,6 +49,14 @@ ROUTE_EXAMPLES = {
     "GET /emwin/{key}/loop/": "/emwin/radallak/loop/?end=20261120T211529Z-002141&frames=48",
     "GET /emwin/{key}/": "/emwin/radallak/?date=2026-11-20&page=1",
     "GET /emwin/{key}/{id}/": "/emwin/radallak/20261120T211529Z-002141/",
+    "GET /emwin/text/": "/emwin/text/",
+    "GET /emwin/text/{key}/": "/emwin/text/swody1us/?date=2026-12-11&page=1",
+    "GET /emwin/text/{key}/{id}/": "/emwin/text/swody1us/20261211T111453Z-500080/",
+    "GET /emwin/text/{key}/{id}/original.txt": (
+        "/emwin/text/pmdspdmd/20261211T111453Z-500090/original.txt"
+    ),
+    "GET /api/emwin/text/products": "/api/emwin/text/products",
+    "GET /api/emwin/text/products/{key}": "/api/emwin/text/products/swody1us?date=2026-12-11",
     "GET /api/emwin/products": "/api/emwin/products",
     "GET /api/emwin/products/{key}": "/api/emwin/products/imgfnt?date=2026-11-20",
     "GET /api/latest": "/api/latest",
@@ -75,12 +83,14 @@ def _documented_routes() -> list[str]:
     return routes
 
 
-def test_documented_routes_respond(settings):
+def test_documented_routes_respond(settings, tree):
     from fastapi.testclient import TestClient
 
     from sat_datasite.web.app import create_app
+    from tests.conftest import add_text_bulletins
     from tests.test_web import FakeStatus, ingest
 
+    add_text_bulletins(tree)  # the defaults show its national products
     ingest(settings)
     routes = _documented_routes()
     assert routes, "no routes documented"

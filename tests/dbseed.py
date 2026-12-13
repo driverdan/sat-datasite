@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 
-from sat_datasite.naming import ROOT_PARSERS, emwin_product, slugify
+from sat_datasite.naming import ROOT_PARSERS, emwin_product, slugify, ts_slug
 
 
 def add_scan(
@@ -81,6 +81,46 @@ def add_emwin(
             status,
             f"e/{key}/{seq}.thumb.webp" if status == "ready" else None,
             f"e/{key}/{seq}.display.webp" if status == "ready" else None,
+        ),
+    )
+    return cur.lastrowid
+
+
+def text_filename(product_id: str, issued: str, seq: str = "000001") -> str:
+    """A bulletin file name of SatDump's form for ``issued`` (ISO UTC)."""
+    stamp = ts_slug(issued).replace("T", "").rstrip("Z")
+    return f"A_XXUS53KXXX{stamp[6:12]}_C_KWIN_{stamp}_{seq}-3-{product_id}.txt"
+
+
+def add_text(
+    conn: sqlite3.Connection,
+    product_id: str,
+    issued: str,
+    seq: str = "000001",
+    *,
+    status: str = "ready",
+    prefixes: str = "",
+    headline: str | None = None,
+    mtime_ns: int = 1_000_000_000,
+) -> int:
+    """Seed one ``emwin_text`` row. The source file is not created."""
+    cur = conn.execute(
+        "INSERT INTO emwin_text (product_id, key, type, office, suffix, issued_time, seq, "
+        "src_relpath, src_size, src_mtime_ns, prefixes, headline, status) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+        (
+            product_id,
+            product_id.lower(),
+            product_id[:3],
+            product_id[3:6],
+            product_id[6:],
+            issued,
+            seq,
+            f"EMWIN/Text/{text_filename(product_id, issued, seq)}",
+            mtime_ns,
+            prefixes,
+            headline,
+            status,
         ),
     )
     return cur.lastrowid

@@ -8,6 +8,9 @@ Design notes (see openspec design D3-D7):
 - A file is eligible once its mtime is older than ``settle_seconds``.
 - Decoding/encoding runs in a process pool; only this process writes to the database.
 - Removals are guarded against a missing/empty mount (D5), per walk root.
+- ``EMWIN/Text/`` bulletins of catalogued types go into ``emwin_text`` (change add-emwin-text).
+  They have no derivatives and no worker job: this process reads each one once, records the
+  zone-code prefixes it found and decides ``ready`` or ``hidden`` from the region settings.
 - With a retention period set, a daily prune deletes expired SatDump output and removes its
   own index rows and derivatives, so the guard never sees those deletions (change
   add-retention-prune). It is the only code that deletes from the data directory.
@@ -23,6 +26,7 @@ import signal
 import sqlite3
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import FIRST_COMPLETED, Executor, Future, ProcessPoolExecutor, wait
 from concurrent.futures.process import BrokenProcessPool
@@ -35,12 +39,23 @@ from .config import Settings
 from .derivatives import Job, JobResult, make_derivatives
 from .naming import (
     EMWIN_ROOT,
+    EMWIN_TEXT_DIR,
+    EMWIN_TEXT_MAX_BYTES,
+    EMWIN_TEXT_REGION_PREFIXES,
     ROOT_PARSERS,
     EmwinName,
     ProductName,
     ScanDir,
+    TextName,
+    decode_emwin_text,
     emwin_image_id,
     emwin_product,
+    emwin_text_census_type,
+    emwin_text_headline,
+    emwin_text_prefixes,
+    emwin_text_product,
+    emwin_text_visible,
+    emwin_text_wanted,
     is_satellite_dir,
     is_sector_dir,
     lut_path,
@@ -65,6 +80,11 @@ PRUNE_MAX_SCAN_DIRS_PER_PASS = 50
 PRUNE_MAX_FILES_PER_PASS = 20_000
 PRUNE_MAX_WARNINGS = 20
 PRUNE_DONE, PRUNE_MORE, PRUNE_BLOCKED = "done", "more", "blocked"
+# Text bulletins (change add-emwin-text, design decision 4): the delete-guard unit, and how
+# many one read step takes, so a backlog never holds up imagery for more than a moment.
+TEXT_DIR_REL = f"{EMWIN_ROOT}/{EMWIN_TEXT_DIR}"
+TEXT_MAX_READS_PER_STEP = 500
+TEXT_CENSUS_TYPES_LOGGED = 30
 
 
 # ------------------------------------------------------------------ walking
@@ -89,6 +109,14 @@ class EmwinFile:
     name: EmwinName
 
 
+@dataclass(frozen=True)
+class TextFile:
+    relpath: str
+    size: int
+    mtime_ns: int
+    name: TextName
+
+
 @dataclass
 class WalkResult:
     # walk roots (``IMAGES``, ``L2``) whose top directory was listed successfully
@@ -101,6 +129,12 @@ class WalkResult:
     # EMWIN images and LRIT charts, and the directories (guard units) listed successfully
     emwin_files: dict[str, EmwinFile] = field(default_factory=dict)
     listed_emwin_dirs: set[str] = field(default_factory=set)
+    # Text bulletins. ``text_walked`` is False when the walk was not asked to look at them;
+    # the index update then leaves ``emwin_text`` alone. ``text_seen`` holds every wanted
+    # name present; ``text_files`` only those that were stat'ed (new or not yet read).
+    text_walked: bool = False
+    text_files: dict[str, TextFile] = field(default_factory=dict)
+    text_seen: set[str] = field(default_factory=set)
 
     @property
     def images_ok(self) -> bool:
@@ -116,12 +150,22 @@ def _scandir(path: Path) -> list[os.DirEntry] | None:
         return None
 
 
-def walk(data_dir: Path) -> WalkResult:
+def walk(
+    data_dir: Path,
+    *,
+    text: bool = False,
+    text_known: frozenset[str] | set[str] = frozenset(),
+    text_census: Counter | None = None,
+) -> WalkResult:
     """List every scan directory of every root and stat every product PNG.
 
     ``L2/`` is optional: when it does not exist it is skipped silently.
+
+    With ``text``, wanted ``EMWIN/Text/`` bulletins are collected too. Relpaths in
+    ``text_known`` (already read) are recorded as present without a stat. ``text_census``,
+    when given, counts the names that are not wanted, by type.
     """
-    result = WalkResult()
+    result = WalkResult(text_walked=text)
     for root_name, parse in ROOT_PARSERS.items():
         root = data_dir / root_name
         if not root.is_dir():
@@ -129,7 +173,7 @@ def walk(data_dir: Path) -> WalkResult:
         _walk_root(root, root_name, parse, result)
     emwin = data_dir / EMWIN_ROOT
     if emwin.is_dir():  # optional, like L2/
-        _walk_emwin(emwin, result)
+        _walk_emwin(emwin, result, text, text_known, text_census)
     return result
 
 
@@ -144,8 +188,42 @@ def _add_emwin_file(entry: os.DirEntry, dir_rel: str, name: EmwinName, result: W
     result.emwin_files[rel] = EmwinFile(rel, st.st_size, st.st_mtime_ns, dir_rel, name)
 
 
-def _walk_emwin(root: Path, result: WalkResult) -> None:
-    """List each ``EMWIN/<folder>/``; names are matched before any stat (``Text/`` is 50k+)."""
+def _add_text_file(
+    entry: os.DirEntry, known: frozenset[str] | set[str], census: Counter | None, result: WalkResult
+) -> None:
+    name = emwin_text_wanted(entry.name)
+    if name is None:
+        if census is not None:
+            type_ = emwin_text_census_type(entry.name)
+            if type_ is not None:
+                census[type_] += 1
+        return
+    rel = f"{TEXT_DIR_REL}/{entry.name}"
+    result.text_seen.add(rel)
+    if rel in known:
+        return  # read already: bulletins arrive whole, so it is not stat'ed again
+    if entry.is_symlink():
+        # The target is not stat'ed: it may be outside the data directory, and nothing about
+        # it belongs in the index. The read step checks containment before opening it.
+        result.text_files[rel] = TextFile(rel, 0, 0, name)
+        return
+    try:
+        st = entry.stat(follow_symlinks=False)
+    except OSError:
+        return
+    if not entry.is_file(follow_symlinks=False):
+        return
+    result.text_files[rel] = TextFile(rel, st.st_size, st.st_mtime_ns, name)
+
+
+def _walk_emwin(
+    root: Path,
+    result: WalkResult,
+    text: bool = False,
+    text_known: frozenset[str] | set[str] = frozenset(),
+    text_census: Counter | None = None,
+) -> None:
+    """List each ``EMWIN/<folder>/``; names are matched before any stat (``Text/`` is 100k+)."""
     folders = _scandir(root)
     if folders is None:
         return
@@ -157,7 +235,11 @@ def _walk_emwin(root: Path, result: WalkResult) -> None:
             continue
         dir_rel = f"{EMWIN_ROOT}/{folder.name}"
         result.listed_emwin_dirs.add(dir_rel)
+        bulletins = text and dir_rel == TEXT_DIR_REL
         for entry in entries:
+            if bulletins and entry.name.endswith(("txt", "TXT")):
+                _add_text_file(entry, text_known, text_census, result)
+                continue
             name = parse_emwin_file(entry.name)
             if name is not None:
                 _add_emwin_file(entry, dir_rel, name, result)
@@ -262,6 +344,11 @@ class PassStats:
     emwin_changed: int = 0
     emwin_removed: int = 0
     emwin_removal_skipped: int = 0
+    # Text bulletins (emwin_text)
+    text_new: int = 0
+    text_changed: int = 0
+    text_removed: int = 0
+    text_removal_skipped: int = 0
     seconds: float = 0.0
 
 
@@ -273,6 +360,7 @@ class PruneStats:
     empty_dirs: int = 0
     products: int = 0
     emwin_images: int = 0
+    emwin_text: int = 0
     derivatives: int = 0
     failed: int = 0
 
@@ -306,6 +394,7 @@ class Ingestor:
         self.last_walk: WalkResult | None = None
         # EMWIN files skipped by UNIQUE(key, issued_time, seq), warned about once per process
         self._emwin_conflicts: set[str] = set()
+        self._text_census_logged = False
         # Retention: paths that could not be deleted in the prune under way (not retried until
         # the next daily prune), and whether that prune has deleted or failed anything yet.
         self._prune_failed: set[str] = set()
@@ -313,6 +402,8 @@ class Ingestor:
         self._prune_blocked_logged = False
         self.recover()
         self.refresh_emwin_keys()
+        self.warn_unknown_text_regions()
+        self.refresh_text_visibility()
 
     # ---------------------------------------------------------- startup recovery
 
@@ -391,11 +482,71 @@ class Ingestor:
                 blocked,
             )
 
+    def warn_unknown_text_regions(self) -> None:
+        for region in sorted(self.settings.emwin_text_region_set - EMWIN_TEXT_REGION_PREFIXES):
+            log.warning(
+                "SATDS_EMWIN_TEXT_REGIONS: %s is not a known state or marine area; "
+                "no bulletin may match it",
+                region,
+            )
+
+    def refresh_text_visibility(self) -> None:
+        """Re-decide ``ready``/``hidden`` for every read bulletin from the current settings.
+
+        Runs once at startup, since settings and the catalog only change with a restart. It
+        uses the zone prefixes stored when each bulletin was read, so no file is opened.
+
+        Rows whose name is no longer wanted (a type left the catalog) are deleted here.
+        That is a removal outside the delete guard, on purpose: the guard protects against
+        files that vanish, and these files are still there.
+        """
+        regions = self.settings.emwin_text_region_set
+        national = self.settings.emwin_text_national
+        show: list[int] = []
+        hide: list[int] = []
+        drop: list[int] = []
+        for r in self.conn.execute("SELECT id, product_id, prefixes, status FROM emwin_text"):
+            if emwin_text_product(r["product_id"]) is None:
+                drop.append(r["id"])
+            elif r["status"] in ("ready", "hidden"):
+                prefixes = tuple(p for p in r["prefixes"].split(",") if p)
+                visible = emwin_text_visible(r["product_id"], prefixes, regions, national)
+                if visible and r["status"] == "hidden":
+                    show.append(r["id"])
+                elif not visible and r["status"] == "ready":
+                    hide.append(r["id"])
+        if not (show or hide or drop):
+            return
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            for status, ids in (("ready", show), ("hidden", hide)):
+                self.conn.executemany(
+                    "UPDATE emwin_text SET status = ? WHERE id = ?", [(status, i) for i in ids]
+                )
+            self.conn.executemany("DELETE FROM emwin_text WHERE id = ?", [(i,) for i in drop])
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        log.info(
+            "text bulletins after a settings or catalog change: %d now shown, %d now hidden, "
+            "%d removed (type no longer indexed)",
+            len(show),
+            len(hide),
+            len(drop),
+        )
+
     # ---------------------------------------------------------- index update
 
-    def update_index(self, result: WalkResult) -> PassStats:
-        """Apply a walk to the index: add new, reset changed, remove missing (guarded)."""
+    def update_index(self, result: WalkResult, text_rows: dict | None = None) -> PassStats:
+        """Apply a walk to the index: add new, reset changed, remove missing (guarded).
+
+        ``text_rows`` is ``load_text_rows()`` when the caller already has it (one read of
+        the table per pass serves both the walk and this update).
+        """
         stats = PassStats()
+        if result.text_walked and text_rows is None:
+            text_rows = self.load_text_rows()
         existing = {
             r["src_relpath"]: r
             for r in self.conn.execute(
@@ -491,6 +642,8 @@ class Ingestor:
                         "(SELECT 1 FROM products p WHERE p.scan_id = scans.id)"
                     )
             files_to_delete += self._update_emwin(result, stats)
+            if result.text_walked:
+                self._update_text(result, text_rows, stats)
             self.conn.execute("COMMIT")
         except BaseException:
             self.conn.execute("ROLLBACK")
@@ -587,6 +740,172 @@ class Ingestor:
                 files_to_delete += [p for p in (row["thumb_relpath"], row["display_relpath"]) if p]
             stats.emwin_removed += len(rows)
         return files_to_delete
+
+    def load_text_rows(self) -> dict:
+        """Every ``emwin_text`` row by source relpath: what a pass needs, and no more."""
+        return {
+            r["src_relpath"]: r
+            for r in self.conn.execute(
+                "SELECT id, src_relpath, src_size, src_mtime_ns, status FROM emwin_text"
+            )
+        }
+
+    def _update_text(self, result: WalkResult, existing: dict, stats: PassStats) -> None:
+        """Apply the walk's text bulletins to ``emwin_text``, inside ``update_index``'s transaction.
+
+        New names become ``pending``; ``read_text`` takes them from there. A row is removed
+        when its file is gone, guarded with ``EMWIN/Text`` as one unit of its own.
+        """
+        for rel, f in result.text_files.items():
+            row = existing.get(rel)
+            if row is None:
+                n = f.name
+                inserted = self.conn.execute(
+                    "INSERT INTO emwin_text (product_id, key, type, office, suffix, issued_time, "
+                    "seq, src_relpath, src_size, src_mtime_ns) VALUES (?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT DO NOTHING",
+                    (
+                        n.product_id,
+                        n.product_id.lower(),
+                        n.type,
+                        n.office,
+                        n.suffix,
+                        n.issued_iso,
+                        n.seq,
+                        rel,
+                        f.size,
+                        f.mtime_ns,
+                    ),
+                ).rowcount
+                if inserted:
+                    stats.text_new += 1
+                elif rel not in self._emwin_conflicts:
+                    self._emwin_conflicts.add(rel)
+                    log.warning(
+                        "not indexing %s: another bulletin of the same product has the same "
+                        "time and sequence number",
+                        rel,
+                    )
+            elif row["src_size"] != f.size or row["src_mtime_ns"] != f.mtime_ns:
+                self.conn.execute(
+                    "UPDATE emwin_text SET src_size = ?, src_mtime_ns = ?, status = 'pending', "
+                    "attempts = 0, next_attempt_at = 0, last_error = NULL WHERE id = ?",
+                    (f.size, f.mtime_ns, row["id"]),
+                )
+                stats.text_changed += 1
+
+        if not existing:
+            return
+        if TEXT_DIR_REL not in result.listed_emwin_dirs:
+            log.warning(
+                "%s/ is missing or unreadable; keeping its indexed text bulletins", TEXT_DIR_REL
+            )
+            return
+        missing = [row for rel, row in existing.items() if rel not in result.text_seen]
+        if not missing:
+            return
+        fraction = self.settings.delete_guard_fraction
+        if len(missing) > fraction * len(existing):
+            stats.text_removal_skipped = len(missing)
+            log.warning(
+                "delete guard: %d of %d indexed text bulletins in %s/ are missing at the "
+                "source (more than SATDS_DELETE_GUARD_FRACTION=%s); not removing them. "
+                "Check the data mount, or raise SATDS_DELETE_GUARD_FRACTION for one run.",
+                len(missing),
+                len(existing),
+                TEXT_DIR_REL,
+                fraction,
+            )
+            return
+        self.conn.executemany(
+            "DELETE FROM emwin_text WHERE id = ?", [(row["id"],) for row in missing]
+        )
+        stats.text_removed = len(missing)
+
+    # ---------------------------------------------------------- text bulletins
+
+    def read_text(self, limit: int | None = None) -> int:
+        """Read up to ``limit`` settled, unread bulletins; return how many were handled.
+
+        Each becomes ``ready`` or ``hidden`` (read, with its zone prefixes and headline
+        stored) or ``error`` (retried with backoff). Runs in this process: a read is a
+        small local file and a line scan, cheaper than handing it to a worker.
+        """
+        if limit is None:
+            limit = TEXT_MAX_READS_PER_STEP
+        if limit <= 0 or not self.settings.emwin_text_enabled or self.stop_event.is_set():
+            return 0
+        now = self.clock()
+        settled_before_ns = int((now - self.settings.settle_seconds) * 1e9)
+        rows = self.conn.execute(
+            "SELECT id, product_id, type, src_relpath, attempts FROM emwin_text "
+            "WHERE status IN ('pending', 'error') AND next_attempt_at <= ? AND src_mtime_ns <= ? "
+            "ORDER BY issued_time DESC, seq DESC, id LIMIT ?",
+            (now, settled_before_ns, limit),
+        ).fetchall()
+        if not rows:
+            return 0
+        regions = self.settings.emwin_text_region_set
+        national = self.settings.emwin_text_national
+        real_root = os.path.realpath(self.data_dir)
+        # Read everything first: the write lock is held only for the updates, never while
+        # waiting on the data directory (web's startup migrate() needs that lock too).
+        failed: list[tuple] = []
+        done: list[tuple] = []
+        for r in rows:
+            try:
+                body = decode_emwin_text(self._read_bulletin(real_root, r["src_relpath"]))
+            except (OSError, ValueError) as exc:
+                attempts = r["attempts"] + 1
+                log.warning("failed to read %s (attempt %d): %s", r["src_relpath"], attempts, exc)
+                failed.append(
+                    (
+                        attempts,
+                        now + self.backoff(attempts),
+                        f"{type(exc).__name__}: {exc}"[:500],
+                        r["id"],
+                    )
+                )
+                continue
+            prefixes = emwin_text_prefixes(body)
+            visible = emwin_text_visible(r["product_id"], prefixes, regions, national)
+            done.append(
+                (
+                    "ready" if visible else "hidden",
+                    ",".join(prefixes),
+                    emwin_text_headline(r["type"], body),
+                    r["id"],
+                )
+            )
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.executemany(
+                "UPDATE emwin_text SET status = 'error', attempts = ?, next_attempt_at = ?, "
+                "last_error = ? WHERE id = ?",
+                failed,
+            )
+            self.conn.executemany(
+                "UPDATE emwin_text SET status = ?, prefixes = ?, headline = ?, "
+                "last_error = NULL WHERE id = ?",
+                done,
+            )
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        return len(rows)
+
+    @staticmethod
+    def _read_bulletin(real_root: str, rel: str) -> bytes:
+        """A bulletin's bytes. Raises for a path outside the data directory, without opening it."""
+        real = os.path.realpath(os.path.join(real_root, rel))
+        if not real.startswith(real_root + os.sep):
+            raise ValueError("resolves outside the data directory")
+        with open(real, "rb") as fh:
+            raw = fh.read(EMWIN_TEXT_MAX_BYTES + 1)
+        if len(raw) > EMWIN_TEXT_MAX_BYTES:
+            raise ValueError(f"larger than {EMWIN_TEXT_MAX_BYTES} bytes")
+        return raw
 
     def _ensure_scan(self, f: SourceFile) -> int:
         row = self.conn.execute(
@@ -882,6 +1201,7 @@ class Ingestor:
             attempted += 1
             self._prune_file(f, stats, warnings)
         self._prune_orphaned_emwin_rows(sel, stats)
+        self._prune_orphaned_text_rows(sel, stats)
         for d in sel.empty_dirs:
             if d.relpath not in self._prune_failed:
                 self._prune_empty_dir(d, stats, warnings)
@@ -900,7 +1220,7 @@ class Ingestor:
             self._prune_active = True
             log.info(
                 "prune: cutoff=%s removed scan_dirs=%d (files=%d) flat_files=%d empty_dirs=%d | "
-                "index products=%d emwin_images=%d derivatives=%d | failed=%d | %s",
+                "index products=%d emwin_images=%d emwin_text=%d derivatives=%d | failed=%d | %s",
                 sel.cutoff_iso,
                 stats.scan_dirs,
                 stats.scan_files,
@@ -908,6 +1228,7 @@ class Ingestor:
                 stats.empty_dirs,
                 stats.products,
                 stats.emwin_images,
+                stats.emwin_text,
                 stats.derivatives,
                 stats.failed,
                 "more remains" if more else "complete",
@@ -971,14 +1292,19 @@ class Ingestor:
         self._remove_derivatives(gone, stats)
 
     def _prune_file(self, f: retention.ExpiredFile, stats: PruneStats, warnings: list[str]) -> None:
-        """Delete one expired flat file and, for an indexed image, its row and derivatives."""
+        """Delete one expired flat file and, when it is indexed, its row and derivatives."""
         if not retention.remove_file(self.data_dir / f.relpath):
             self._prune_failed.add(f.relpath)
             stats.failed += 1
             warnings.append(f.relpath)
             return
         stats.files += 1
-        if not f.indexed:
+        if f.table == "emwin_text":
+            stats.emwin_text += self.conn.execute(
+                "DELETE FROM emwin_text WHERE src_relpath = ?", (f.relpath,)
+            ).rowcount
+            return
+        if f.table != "emwin_images":
             return
         rows = self.conn.execute(
             "SELECT id, thumb_relpath, display_relpath FROM emwin_images WHERE src_relpath = ?",
@@ -1016,12 +1342,32 @@ class Ingestor:
         stats.emwin_images += len(gone)
         self._remove_derivatives(gone, stats)
 
+    def _prune_orphaned_text_rows(self, sel: retention.Selection, stats: PruneStats) -> None:
+        """The same for ``emwin_text``: expired rows whose file an interrupted prune deleted."""
+        folder = self.data_dir / TEXT_DIR_REL
+        if not folder.is_dir() or folder.is_symlink():
+            return
+        gone = [
+            (row["id"],)
+            for row in self.conn.execute(
+                "SELECT id, src_relpath FROM emwin_text WHERE issued_time < ?", (sel.cutoff_iso,)
+            ).fetchall()
+            if retention.is_gone(self.data_dir / row["src_relpath"])
+        ]
+        self.conn.executemany("DELETE FROM emwin_text WHERE id = ?", gone)
+        stats.emwin_text += len(gone)
+
     def _dir_has_rows(self, d: retention.EmptyDir) -> bool:
         """True while the index still refers to ``d`` (rows the delete guard is holding).
 
         Matched by equality, never LIKE: directory names contain ``_``, a LIKE wildcard.
         """
         if d.kind == "emwin":
+            if (
+                d.relpath == TEXT_DIR_REL
+                and self.conn.execute("SELECT 1 FROM emwin_text LIMIT 1").fetchone()
+            ):
+                return True
             sql, args = "SELECT 1 FROM emwin_images WHERE dir_relpath = ? LIMIT 1", [d.relpath]
         elif d.kind in ("satellite", "sector"):
             prefix = d.root + "/"
@@ -1056,15 +1402,46 @@ class Ingestor:
 
     def walk_and_index(self) -> PassStats:
         started = time.monotonic()
-        result = walk(self.data_dir)
+        # Text bulletins: one read of the table serves the walk (which names need no stat)
+        # and the index update. With text indexing off the folder's bulletins are not looked
+        # at, and update_index leaves emwin_text alone.
+        text_on = self.settings.emwin_text_enabled
+        text_rows = self.load_text_rows() if text_on else None
+        census = Counter() if text_on and not self._text_census_logged else None
+        result = walk(
+            self.data_dir,
+            text=text_on,
+            text_known={
+                rel for rel, r in (text_rows or {}).items() if r["status"] in ("ready", "hidden")
+            },
+            text_census=census,
+        )
         self.last_walk = result
         if not result.images_ok:
             log.warning("cannot list %s/IMAGES; skipping this pass", self.data_dir)
-        stats = self.update_index(result)
+        stats = self.update_index(result, text_rows)
+        if census is not None and TEXT_DIR_REL in result.listed_emwin_dirs:
+            self._log_text_census(census)
         stats.seconds = time.monotonic() - started
         db.set_state(self.conn, "last_pass_at", repr(self.clock()))
         self._log_pass(stats)
         return stats
+
+    def _log_text_census(self, census: Counter) -> None:
+        """Once per start: US bulletins the name filter leaves out, by type, so a missing type
+        can be spotted. That is mostly types not in the catalog, plus the few catalogued ones
+        excluded by product ID (NAVTEX forecasts, national types not on the national list)."""
+        self._text_census_logged = True
+        if not census:
+            return
+        top = census.most_common(TEXT_CENSUS_TYPES_LOGGED)
+        log.info(
+            "text bulletins not indexed (US suffix, not a wanted product): %d files of "
+            "%d types; most common: %s",
+            sum(census.values()),
+            len(census),
+            " ".join(f"{t}={n}" for t, n in top),
+        )
 
     def _log_pass(self, stats: PassStats) -> None:
         counts = dict(
@@ -1076,11 +1453,16 @@ class Ingestor:
                 "SELECT status, COUNT(*) FROM emwin_images GROUP BY status"
             ).fetchall()
         )
+        text = dict(
+            self.conn.execute("SELECT status, COUNT(*) FROM emwin_text GROUP BY status").fetchall()
+        )
         log.info(
             "pass done in %.2fs: new=%d changed=%d removed=%d removal_skipped=%d | "
             "ready=%d/%d pending=%d processing=%d error=%d | "
             "emwin new=%d changed=%d removed=%d removal_skipped=%d "
-            "emwin_ready=%d/%d emwin_error=%d",
+            "emwin_ready=%d/%d emwin_error=%d | "
+            "text new=%d changed=%d removed=%d removal_skipped=%d text_ready=%d/%d text_pending=%d "
+            "text_error=%d",
             stats.seconds,
             stats.new,
             stats.changed,
@@ -1098,6 +1480,14 @@ class Ingestor:
             emwin.get("ready", 0),
             sum(emwin.values()),
             emwin.get("error", 0),
+            stats.text_new,
+            stats.text_changed,
+            stats.text_removed,
+            stats.text_removal_skipped,
+            text.get("ready", 0),
+            sum(text.values()),
+            text.get("pending", 0),
+            text.get("error", 0),
         )
 
     def run_once(self) -> None:
@@ -1106,6 +1496,8 @@ class Ingestor:
             self.walk_and_index()
             while self.prune_if_due() == PRUNE_MORE and not self.stop_event.is_set():
                 pass  # a due prune runs to completion; blocked or failed entries do not loop
+            while self.read_text():
+                pass  # every settled bulletin; a failed read is not due again, so this ends
             while True:
                 self.pool_restarted = False
                 self.fill()
@@ -1124,6 +1516,7 @@ class Ingestor:
         try:
             while not self.stop_event.is_set():
                 self.walk_and_index()
+                self.read_text()  # one step per pass: a backlog is spread over passes
                 self.prune_if_due()
                 deadline = time.monotonic() + self.settings.poll_seconds
                 while not self.stop_event.is_set():

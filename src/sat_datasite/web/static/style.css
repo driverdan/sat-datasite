@@ -69,3 +69,18 @@ h2 { font-size: 1rem; margin: 0; }
 .loop-controls button, .loop-controls select { background: var(--panel); color: var(--fg); border: 1px solid var(--border); border-radius: 4px; padding: .3rem .6rem; min-width: 2.4rem; }
 .loop-controls button:disabled, .loop-controls input:disabled { opacity: .4; }
 .loop-scrub { flex: 1 1 12rem; accent-color: var(--accent); }
+
+/* EMWIN text bulletins (add-emwin-text). */
+table.listing { border-collapse: collapse; width: 100%; }
+/* The catalog is one table per subject: fixed widths keep their columns in line. */
+table.catalog { table-layout: fixed; }
+table.catalog th:nth-child(1) { width: 22rem; }
+table.catalog th:nth-child(2) { width: 4.5rem; }
+table.catalog th:nth-child(3) { width: 13rem; }
+table.catalog th:nth-child(5) { width: 4.5rem; }
+table.listing th, table.listing td { text-align: left; padding: .3rem .75rem .3rem 0; border-bottom: 1px solid var(--border); vertical-align: top; }
+table.listing th { color: var(--muted); font-weight: 400; font-size: .85rem; }
+table.listing time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.headline { color: var(--muted); }
+.bulletin-headline { font-weight: 600; }
+pre.bulletin { font: 13px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 1rem; overflow-x: auto; white-space: pre; tab-size: 8; }

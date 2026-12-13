@@ -68,10 +68,10 @@ def test_selects_only_entries_older_than_the_period(old):
         f"{METEOSAT}/{MET_OLD_B}",
         f"EMWIN/Text/{TEXT_OLD}",
     }
-    indexed = {f.relpath: f.indexed for f in sel.files}
-    assert indexed[f"EMWIN/Text/{TEXT_OLD}"] is False
-    assert indexed[f"IMAGES/{LRIT_OLD}"] is True
-    assert indexed[f"{METEOSAT}/{MET_OLD_A}"] is True
+    table = {f.relpath: f.table for f in sel.files}
+    assert table[f"EMWIN/Text/{TEXT_OLD}"] == "emwin_text"  # a zone forecast: an indexed type
+    assert table[f"IMAGES/{LRIT_OLD}"] == "emwin_images"
+    assert table[f"{METEOSAT}/{MET_OLD_A}"] == "emwin_images"
     assert sel.empty_dirs == []  # Unknown/ is empty, but its mtime (RETAIN_NOW) is recent
     assert snapshot(old.root) == before  # selection deletes nothing
 

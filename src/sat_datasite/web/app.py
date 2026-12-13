@@ -12,7 +12,13 @@ from datetime import date as date_cls
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+)
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
@@ -20,9 +26,13 @@ from .. import db
 from ..config import Settings, get_settings
 from ..naming import (
     EMWIN_SUBJECTS,
+    EMWIN_TEXT_MAX_BYTES,
+    EMWIN_TEXT_SUBJECTS,
     KINDS,
+    decode_emwin_text,
     emwin_image_id,
     emwin_product,
+    emwin_text_product,
     lut_file,
     parse_emwin_image_id,
     parse_iso,
@@ -36,6 +46,7 @@ log = logging.getLogger("sat_datasite.web")
 
 HERE = Path(__file__).resolve().parent
 PAGE_SIZE = 48
+MAX_PAGE = 1_000_000  # far past any history; keeps the SQL offset within SQLite's integers
 LOOP_MAX_FRAMES = 48
 LOOP_FRAME_CHOICES = (12, 24, 48)
 DERIVATIVE_CACHE = "public, max-age=31536000, immutable"
@@ -99,6 +110,10 @@ def create_app(
         loop_ending_at_url=urls.loop_ending_at_url,
         emwin_loop_url=urls.emwin_loop_url,
         emwin_loop_ending_at_url=urls.emwin_loop_ending_at_url,
+        emwin_text_catalog_url=urls.emwin_text_catalog_url,
+        emwin_text_product_url=urls.emwin_text_product_url,
+        emwin_text_page_url=urls.emwin_text_page_url,
+        emwin_text_original_url=urls.emwin_text_original_url,
         static_url=urls.static_url,
         humanize_age=humanize_age,
         utc_label=utc_label,
@@ -297,6 +312,93 @@ def create_app(
         )
         return [emwin_entry(r) for r in rows[:PAGE_SIZE]], len(rows) > PAGE_SIZE
 
+    # ------------------------------------------------------------ EMWIN text data
+
+    def text_entry(row) -> dict | None:
+        """A bulletin row plus its catalog name and subject, looked up now (never stored).
+
+        None when the product has left the catalog since the row was indexed; ingest removes
+        such rows at its next start.
+        """
+        product = emwin_text_product(row["product_id"])
+        if product is None:
+            return None
+        return {
+            **dict(row),
+            "name": product.name,
+            "subject": product.subject,
+            "bulletin_id": urls.text_id(row),
+        }
+
+    def text_catalog(conn) -> list[tuple[str, list[dict]]]:
+        """Newest bulletin of every visible product, by subject, then by name within one."""
+        rows = db.text_product_index(conn) if conn is not None else []
+        entries = [e for e in map(text_entry, rows) if e is not None]
+        order = {subj: i for i, subj in enumerate(EMWIN_TEXT_SUBJECTS)}
+        groups: dict[str, list[dict]] = {}
+        for e in sorted(entries, key=lambda e: (e["name"].lower(), e["key"])):
+            groups.setdefault(e["subject"], []).append(e)
+        return sorted(groups.items(), key=lambda g: order.get(g[0], len(order)))
+
+    def require_text_product(conn, key: str) -> dict:
+        row = db.newest_text(conn, key) if conn is not None else None
+        entry = text_entry(row) if row is not None else None
+        if entry is None:
+            raise HTTPException(404, "unknown text product")
+        return entry
+
+    def text_history(conn, key: str, date: str | None, page: int):
+        rows = db.list_text(
+            conn, key, date=date, limit=PAGE_SIZE + 1, offset=(page - 1) * PAGE_SIZE
+        )
+        return [text_entry(r) for r in rows[:PAGE_SIZE]], len(rows) > PAGE_SIZE
+
+    def require_bulletin(conn, key: str, bulletin_id: str) -> dict:
+        ident = urls.parse_text_id(bulletin_id)
+        row = db.get_text(conn, key, *ident) if ident and conn is not None else None
+        entry = text_entry(row) if row is not None else None
+        if entry is None:
+            raise HTTPException(404, "no such bulletin")
+        return entry
+
+    def bulletin_bytes(e: dict) -> bytes:
+        """The bulletin's source file, from its stored relpath, for the page and the original.
+
+        404 unless it is inside the data directory, readable and within the size limit. A
+        bulletin is not stat'ed again once read, so the limit is applied here on every read.
+        """
+        real_root = os.path.realpath(settings.data_dir)
+        real = os.path.realpath(os.path.join(real_root, e["src_relpath"]))
+        if not real.startswith(real_root + os.sep) or not os.path.isfile(real):
+            raise HTTPException(404)
+        try:
+            with open(real, "rb") as fh:
+                raw = fh.read(EMWIN_TEXT_MAX_BYTES + 1)
+        except OSError:
+            raise HTTPException(404) from None
+        if len(raw) > EMWIN_TEXT_MAX_BYTES:
+            raise HTTPException(404)
+        return raw
+
+    def text_product_json(e: dict) -> dict:
+        return {
+            "key": e["key"],
+            "name": e["name"],
+            "type": e["type"],
+            "office": e["office"],
+            "subject": e["subject"],
+            "history_url": urls.emwin_text_product_url(e),
+        }
+
+    def text_bulletin_json(e: dict) -> dict:
+        return {
+            "id": e["bulletin_id"],
+            "issued_time": e["issued_time"],
+            "headline": e["headline"],
+            "page_url": urls.emwin_text_page_url(e),
+            "original_url": urls.emwin_text_original_url(e),
+        }
+
     def emwin_image_json(e: dict) -> dict:
         return {
             "id": e["image_id"],
@@ -437,7 +539,7 @@ def create_app(
 
     @app.get("/api/emwin/products/{key}")
     def api_emwin_product_images(
-        key: str, date: str | None = None, page: int = Query(1, ge=1), conn=Conn
+        key: str, date: str | None = None, page: int = Query(1, ge=1, le=MAX_PAGE), conn=Conn
     ):
         newest = require_emwin_product(conn, key)
         items, has_more = emwin_history(conn, key, check_date(date), page)
@@ -452,6 +554,31 @@ def create_app(
     def api_emwin_loop(key: str, end: str | None = None, frames: int = LoopFrames, conn=Conn):
         loop = emwin_loop(conn, key, end, frames)
         return {"product": loop["product"], "frames": loop["frames"]}
+
+    # Text API routes also come before /api/{sat}/{sector}/products, which would otherwise
+    # read them as satellite "emwin", sector "text".
+    @app.get("/api/emwin/text/products")
+    def api_text_products(conn=Conn):
+        return {
+            "products": [
+                {**text_product_json(e), "newest": text_bulletin_json(e)}
+                for _subject, entries in text_catalog(conn)
+                for e in entries
+            ]
+        }
+
+    @app.get("/api/emwin/text/products/{key}")
+    def api_text_product_bulletins(
+        key: str, date: str | None = None, page: int = Query(1, ge=1, le=MAX_PAGE), conn=Conn
+    ):
+        newest = require_text_product(conn, key)
+        items, has_more = text_history(conn, key, check_date(date), page)
+        return {
+            "product": text_product_json(newest),
+            "page": page,
+            "has_more": has_more,
+            "items": [text_bulletin_json(e) for e in items],
+        }
 
     def product_json(row) -> dict:
         return {
@@ -535,7 +662,7 @@ def create_app(
         sector: str,
         key: str,
         date: str | None = None,
-        page: int = Query(1, ge=1),
+        page: int = Query(1, ge=1, le=MAX_PAGE),
         conn=Conn,
     ):
         ref = require_sector(conn, sat, sector)
@@ -617,12 +744,83 @@ def create_app(
             {"groups": emwin_catalog(conn), **(await status_context(conn))},
         )
 
+    # Text bulletin pages come before /emwin/{key}/..., which would take "text" as an image
+    # product key (and before /{sat}/{sector}/..., like every EMWIN page).
+    @app.get("/emwin/text/", response_class=HTMLResponse)
+    async def text_catalog_page(request: Request, conn=Conn):
+        return templates.TemplateResponse(
+            request,
+            "emwin_text_catalog.html",
+            {
+                # Off here but not yet in ingest (it applies settings at its next start):
+                # the page says "not enabled" and lists nothing.
+                "groups": text_catalog(conn) if settings.emwin_text_enabled else [],
+                "enabled": settings.emwin_text_enabled,
+                "regions": sorted(settings.emwin_text_region_set),
+                "national": settings.emwin_text_national,
+                **(await status_context(conn)),
+            },
+        )
+
+    @app.get("/emwin/text/{key}/", response_class=HTMLResponse)
+    async def text_product_page(
+        request: Request,
+        key: str,
+        date: str | None = None,
+        page: int = Query(1, ge=1, le=MAX_PAGE),
+        conn=Conn,
+    ):
+        newest = require_text_product(conn, key)
+        date = check_date(date)
+        items, has_more = text_history(conn, key, date, page)
+        return templates.TemplateResponse(
+            request,
+            "emwin_text_product.html",
+            {
+                "product": newest,
+                "items": items,
+                "date": date or "",
+                "page": page,
+                "has_more": has_more,
+                **(await status_context(conn)),
+            },
+        )
+
+    @app.get("/emwin/text/{key}/{bulletin_id}/original.txt")
+    def text_original(key: str, bulletin_id: str, conn=Conn):
+        raw = bulletin_bytes(require_bulletin(conn, key, bulletin_id))
+        # Broadcast content, served as text and never sniffed into anything else.
+        return Response(
+            raw,
+            media_type="text/plain; charset=utf-8",
+            headers={"Cache-Control": ORIGINAL_CACHE, "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.get("/emwin/text/{key}/{bulletin_id}/", response_class=HTMLResponse)
+    async def text_bulletin_page(request: Request, key: str, bulletin_id: str, conn=Conn):
+        e = require_bulletin(conn, key, bulletin_id)
+        body = decode_emwin_text(bulletin_bytes(e))
+        ident = (e["issued_time"], e["seq"])
+        older = db.text_neighbor(conn, key, *ident, "older")
+        newer = db.text_neighbor(conn, key, *ident, "newer")
+        return templates.TemplateResponse(
+            request,
+            "emwin_text_bulletin.html",
+            {
+                "e": e,
+                "body": body,
+                "older": text_entry(older) if older else None,
+                "newer": text_entry(newer) if newer else None,
+                **(await status_context(conn)),
+            },
+        )
+
     @app.get("/emwin/{key}/", response_class=HTMLResponse)
     async def emwin_product_page(
         request: Request,
         key: str,
         date: str | None = None,
-        page: int = Query(1, ge=1),
+        page: int = Query(1, ge=1, le=MAX_PAGE),
         conn=Conn,
     ):
         newest = require_emwin_product(conn, key)
@@ -710,7 +908,7 @@ def create_app(
         sector: str,
         key: str,
         date: str | None = None,
-        page: int = Query(1, ge=1),
+        page: int = Query(1, ge=1, le=MAX_PAGE),
         conn=Conn,
     ):
         ref = require_sector(conn, sat, sector)

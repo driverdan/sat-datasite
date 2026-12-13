@@ -297,13 +297,17 @@ def test_unlistable_emwin_folder_keeps_its_images(settings, tree, monkeypatch, c
 def test_deleted_emwin_folder_keeps_its_images(settings, tree, caplog):
     ing = _ready(settings)
     shutil.rmtree(tree.emwin / "GOES")
-    shutil.rmtree(tree.emwin / "Text")  # had no indexed images: no warning for it
+    shutil.rmtree(tree.emwin / "Text")  # had no indexed images: no image warning for it
     with caplog.at_level(logging.WARNING):
         stats = ing.walk_and_index()
     assert stats.emwin_removed == 0
     assert _count(ing, "dir_relpath = 'EMWIN/GOES'") == 1
     assert "EMWIN/GOES/ is missing or unreadable" in caplog.text
-    assert "Text" not in caplog.text
+    # Its one indexed bulletin is kept by the text guard, which says so in its own words.
+    assert "EMWIN/Text/ is missing or unreadable; keeping its indexed EMWIN images" not in (
+        caplog.text
+    )
+    assert "EMWIN/Text/ is missing or unreadable; keeping its indexed text bulletins" in caplog.text
     ing.close()
 
 

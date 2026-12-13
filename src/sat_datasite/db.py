@@ -98,6 +98,33 @@ MIGRATIONS: list[str] = [
         WHERE kind = 'composite' AND substr(display_name, 1, 4) = 'ABI '
           AND trim(substr(display_name, 5)) <> '';
     """,
+    # 4: EMWIN text bulletins (change add-emwin-text). No bodies: text is served from the
+    # source file. ``prefixes`` is kept for hidden rows too, so a change of the region
+    # settings is applied from the index, without reading any file again.
+    """
+    CREATE TABLE emwin_text (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        product_id TEXT NOT NULL,           -- 8 characters: type, office, suffix
+        key TEXT NOT NULL,                  -- URL key: product_id in lower case
+        type TEXT NOT NULL,
+        office TEXT NOT NULL,
+        suffix TEXT NOT NULL,
+        issued_time TEXT NOT NULL,          -- ISO UTC, from the KWIN timestamp
+        seq TEXT NOT NULL,                  -- 6-digit sequence
+        src_relpath TEXT NOT NULL UNIQUE,
+        src_size INTEGER NOT NULL,
+        src_mtime_ns INTEGER NOT NULL,
+        prefixes TEXT NOT NULL DEFAULT '',  -- sorted zone-code prefixes, e.g. NC,SC (empty for none)
+        headline TEXT,
+        status TEXT NOT NULL DEFAULT 'pending',   -- pending | ready | hidden | error
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at REAL NOT NULL DEFAULT 0,
+        last_error TEXT,
+        UNIQUE (key, issued_time, seq)
+    );
+    CREATE INDEX emwin_text_by_key ON emwin_text (key, status, issued_time, seq);
+    CREATE INDEX emwin_text_by_status ON emwin_text (status, next_attempt_at);
+    """,
 ]
 
 
@@ -602,3 +629,90 @@ def emwin_last_received(conn: sqlite3.Connection) -> int | None:
     return conn.execute(
         "SELECT MAX(src_mtime_ns) FROM emwin_images WHERE source = 'emwin'"
     ).fetchone()[0]
+
+
+# ---------------------------------------------------------------- EMWIN text bulletins
+
+TEXT_COLUMNS = """
+    t.product_id, t.key, t.type, t.office, t.suffix, t.issued_time, t.seq,
+    t.src_relpath, t.src_size, t.src_mtime_ns, t.headline
+"""
+TEXT_VISIBLE = "t.status = 'ready'"
+
+
+def text_product_index(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Each text product key with its newest visible bulletin (unordered; group in Python)."""
+    return conn.execute(
+        f"""
+        SELECT * FROM (
+            SELECT {TEXT_COLUMNS},
+                   ROW_NUMBER() OVER (
+                       PARTITION BY t.key ORDER BY t.issued_time DESC, t.seq DESC, t.id DESC
+                   ) AS rn
+            FROM emwin_text t
+            WHERE {TEXT_VISIBLE}
+        )
+        WHERE rn = 1
+        """
+    ).fetchall()
+
+
+def get_text(conn: sqlite3.Connection, key: str, issued_time: str, seq: str) -> sqlite3.Row | None:
+    """A visible bulletin by natural key (product key, issue time, sequence)."""
+    return conn.execute(
+        f"""
+        SELECT {TEXT_COLUMNS} FROM emwin_text t
+        WHERE t.key = ? AND t.issued_time = ? AND t.seq = ? AND {TEXT_VISIBLE}
+        """,
+        (key, issued_time, seq),
+    ).fetchone()
+
+
+def newest_text(conn: sqlite3.Connection, key: str) -> sqlite3.Row | None:
+    return conn.execute(
+        f"""
+        SELECT {TEXT_COLUMNS} FROM emwin_text t
+        WHERE t.key = ? AND {TEXT_VISIBLE}
+        ORDER BY t.issued_time DESC, t.seq DESC LIMIT 1
+        """,
+        (key,),
+    ).fetchone()
+
+
+def list_text(
+    conn: sqlite3.Connection,
+    key: str,
+    *,
+    date: str | None = None,
+    limit: int = 48,
+    offset: int = 0,
+) -> list[sqlite3.Row]:
+    """Visible bulletins of one product, newest first; ``date`` is UTC ``YYYY-MM-DD``."""
+    where = ["t.key = ?", TEXT_VISIBLE]
+    params: list = [key]
+    if date:
+        where.append("substr(t.issued_time, 1, 10) = ?")
+        params.append(date)
+    return conn.execute(
+        f"""
+        SELECT {TEXT_COLUMNS} FROM emwin_text t
+        WHERE {" AND ".join(where)}
+        ORDER BY t.issued_time DESC, t.seq DESC LIMIT ? OFFSET ?
+        """,
+        [*params, limit, offset],
+    ).fetchall()
+
+
+def text_neighbor(
+    conn: sqlite3.Connection, key: str, issued_time: str, seq: str, direction: str
+) -> sqlite3.Row | None:
+    """Nearest older (``direction='older'``) or newer visible bulletin of a product."""
+    op, order = ("<", "DESC") if direction == "older" else (">", "ASC")
+    return conn.execute(
+        f"""
+        SELECT {TEXT_COLUMNS} FROM emwin_text t
+        WHERE t.key = ? AND (t.issued_time, t.seq) {op} (?, ?) AND {TEXT_VISIBLE}
+        ORDER BY t.issued_time {order}, t.seq {order} LIMIT 1
+        """,
+        (key, issued_time, seq),
+    ).fetchone()

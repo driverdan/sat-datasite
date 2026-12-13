@@ -12,12 +12,21 @@ from sat_datasite.ingest import Ingestor, InlineExecutor
 from sat_datasite.status import ReceiverStatus
 from sat_datasite.web import urls
 from sat_datasite.web.app import create_app
+from tests import dbseed
 from tests.conftest import (
     NOW,
     OLD_MTIME,
     RADALLAK_A,
     RADALLAK_B,
+    TXT_LSR,
+    TXT_PMD,
+    TXT_PNS,
+    TXT_ZFP,
+    add_text_bulletins,
+    bulletin,
     make_settings,
+    text_name,
+    write_bulletin,
     write_png,
 )
 
@@ -914,3 +923,378 @@ def test_loop_lrit_anchored_oldest_first(tmp_path, tree):
         page = c.get("/emwin/lrit-pac24/loop/?end=20261120T060000Z")
         assert page.status_code == 200
         assert loop_data(page.text)["frames"] == api["frames"]
+
+
+# ------------------------------------------------------------------ EMWIN text bulletins
+
+TEXT_SUBJECT_RE = re.compile(r'data-subject="([^"]+)"')
+TEXT_PRODUCT_RE = re.compile(r'data-product="([^"]+)"')
+TEXT_BULLETIN_RE = re.compile(r'data-bulletin="([^"]+)"')
+
+
+@pytest.fixture
+def text_settings(tmp_path, tree):
+    add_text_bulletins(tree)
+    return make_settings(tmp_path, tree.root, emwin_text_regions="IN")
+
+
+@pytest.fixture
+def text_client(text_settings):
+    ingest(text_settings)
+    app = create_app(text_settings, status_client=FakeStatus(), clock=lambda: NOW)
+    with TestClient(app) as c:
+        yield c
+
+
+def _text_products(client):
+    return {p["key"]: p for p in client.get("/api/emwin/text/products").json()["products"]}
+
+
+def test_text_catalog_subject_order(text_client):
+    r = text_client.get("/emwin/text/")
+    assert r.status_code == 200
+    assert TEXT_SUBJECT_RE.findall(r.text) == [
+        "Watches, warnings &amp; advisories",
+        "Forecasts",
+        "Reports &amp; statements",
+        "National",
+    ]
+    assert TEXT_PRODUCT_RE.findall(r.text) == [
+        "npwindin",
+        "afdindin",
+        "zfpindin",
+        "lsrindin",
+        "pnsindin",
+        "swody1us",
+        "pmdspdmd",
+    ]
+    assert "WIND ADVISORY IN EFFECT FOR INZ048" in r.text  # the newer of the pair
+    assert "hwosgfmo" not in r.text and "SECRET" not in r.text
+
+
+def test_text_catalog_order_within_subject(text_settings, tree):
+    write_bulletin(
+        tree, text_name("ZFPIWXIN", "500300"), bulletin("FPUS53 KIWX 111114", "ZFPIWX", "", "Dry.")
+    )
+    ingest(text_settings)
+    with TestClient(create_app(text_settings, status_client=FakeStatus())) as c:
+        keys = TEXT_PRODUCT_RE.findall(c.get("/emwin/text/").text)
+    assert keys[1:4] == ["afdindin", "zfpindin", "zfpiwxin"]
+
+
+def test_text_catalog_empty_and_not_enabled(tmp_path, tree):
+    settings = make_settings(tmp_path, tree.root)  # national only: nothing visible here
+    ingest(settings)
+    with TestClient(create_app(settings, status_client=FakeStatus())) as c:
+        r = c.get("/emwin/text/")
+        assert r.status_code == 200
+        assert "No text bulletins have been ingested yet" in r.text
+        assert c.get("/api/emwin/text/products").json() == {"products": []}
+    off = make_settings(tmp_path, tree.root, emwin_text_national=False)
+    with TestClient(create_app(off, status_client=FakeStatus())) as c:
+        r = c.get("/emwin/text/")
+        assert r.status_code == 200
+        assert "Text bulletins are not enabled" in r.text
+        assert "SATDS_EMWIN_TEXT_REGIONS" in r.text
+
+
+def test_text_catalog_lists_nothing_when_web_has_text_off(text_client, text_settings):
+    """Web restarted with text off before ingest was: the index still has ready rows."""
+    assert TEXT_PRODUCT_RE.findall(text_client.get("/emwin/text/").text)
+    off = text_settings.model_copy(
+        update={"emwin_text_regions": None, "emwin_text_national": False}
+    )
+    with TestClient(create_app(off, status_client=FakeStatus())) as c:
+        r = c.get("/emwin/text/")
+        assert r.status_code == 200
+        assert "Text bulletins are not enabled" in r.text
+        assert TEXT_PRODUCT_RE.findall(r.text) == []
+
+
+def test_text_catalog_without_db(tmp_path, tree):
+    settings = make_settings(tmp_path, tree.root)
+    c = TestClient(create_app(settings, status_client=FakeStatus()))  # no lifespan, no DB
+    assert c.get("/emwin/text/").status_code == 200
+    assert c.get("/emwin/text/swody1us/").status_code == 404
+
+
+def test_text_history_and_date_filter(text_client):
+    r = text_client.get("/emwin/text/npwindin/")
+    assert r.status_code == 200
+    assert TEXT_BULLETIN_RE.findall(r.text) == [
+        "20261211T084706Z-500115",
+        "20261211T084706Z-500111",
+    ]
+    r = text_client.get("/emwin/text/npwindin/?date=2026-12-11")
+    assert len(TEXT_BULLETIN_RE.findall(r.text)) == 2
+    r = text_client.get("/emwin/text/npwindin/?date=2026-12-10")
+    assert r.status_code == 200
+    assert TEXT_BULLETIN_RE.findall(r.text) == []
+    assert text_client.get("/emwin/text/npwindin/?date=nope").status_code == 422
+
+
+def test_text_history_second_page(text_client, text_settings):
+    conn = db.connect(text_settings.db_path)
+    for i in range(49):  # with the ingested one: 50
+        dbseed.add_text(conn, "AFDINDIN", f"2026-12-10T{i // 60:02d}:{i % 60:02d}:00Z")
+    conn.commit()
+    conn.close()
+    first = text_client.get("/emwin/text/afdindin/")
+    assert len(TEXT_BULLETIN_RE.findall(first.text)) == 48
+    assert 'rel="next"' in first.text
+    second = text_client.get("/emwin/text/afdindin/?page=2")
+    assert TEXT_BULLETIN_RE.findall(second.text) == [
+        "20261210T000100Z-000001",
+        "20261210T000000Z-000001",
+    ]
+    assert 'rel="next"' not in second.text and 'rel="prev"' in second.text
+    api = text_client.get("/api/emwin/text/products/afdindin?page=2").json()
+    assert [i["id"] for i in api["items"]] == TEXT_BULLETIN_RE.findall(second.text)
+    assert api["page"] == 2 and api["has_more"] is False
+
+
+def test_text_older_newer_across_shared_timestamp(text_client):
+    a = text_client.get("/emwin/text/npwindin/20261211T084706Z-500111/")
+    b = text_client.get("/emwin/text/npwindin/20261211T084706Z-500115/")
+    assert a.status_code == b.status_code == 200
+    assert 'class="newer" href="/emwin/text/npwindin/20261211T084706Z-500115/"' in a.text
+    assert "no older" in a.text and 'class="older"' not in a.text
+    assert 'class="older" href="/emwin/text/npwindin/20261211T084706Z-500111/"' in b.text
+    assert "no newer" in b.text and 'class="newer"' not in b.text
+    assert "INZ047" in a.text and "INZ048" in b.text
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/emwin/text/nosuchproduct/",
+        "/emwin/text/nosuchproduct/20261211T111453Z-500010/",
+        "/emwin/text/npwindin/20261211T084706Z/",  # no sequence number
+        "/emwin/text/npwindin/not-an-id/",
+        "/emwin/text/npwindin/20261211T084706Z-999999/",
+        "/emwin/text/hwosgfmo/",  # hidden: another region
+        "/emwin/text/hwosgfmo/20261211T111453Z-500020/",
+        "/emwin/text/hwosgfmo/20261211T111453Z-500020/original.txt",
+        "/emwin/text/wswindin/20261211T111453Z-500150/",  # error: the escaping symlink
+        "/emwin/text/wswindin/20261211T111453Z-500150/original.txt",
+        "/emwin/text/npwindin/20261211T084706Z/original.txt",
+        "/api/emwin/text/products/nosuchproduct",
+        "/api/emwin/text/products/hwosgfmo",
+    ],
+)
+def test_text_404s(text_client, path):
+    assert text_client.get(path).status_code == 404
+
+
+def test_text_routes_leave_emwin_image_routes_alone(text_client):
+    r = text_client.get("/emwin/radallak/")
+    assert r.status_code == 200
+    assert img_srcs(r.text)
+    assert text_client.get("/emwin/text/radallak/").status_code == 404
+
+
+def test_text_bulletin_page_body(text_client):
+    zfp = _text_products(text_client)["zfpindin"]
+    r = text_client.get(zfp["newest"]["page_url"])
+    assert r.status_code == 200
+    assert "\r" not in r.text
+    assert ".TODAY...Sunny. Highs in the mid 40s.\n.TONIGHT...Clear.       Lows  35.\n$$" in r.text
+    assert "Zone Forecast (IND)" in r.text and "Forecasts" in r.text
+    assert f'href="{zfp["newest"]["original_url"]}"' in r.text
+    assert zfp["history_url"] in r.text
+
+
+def test_text_bulletin_markup_is_escaped(text_client):
+    pns = _text_products(text_client)["pnsindin"]["newest"]
+    r = text_client.get(pns["page_url"])
+    assert "&lt;script&gt;alert(1)&lt;/script&gt; &amp; &lt;b&gt;bold&lt;/b&gt;" in r.text
+    assert "<script>alert" not in r.text
+    assert r.headers["content-type"].startswith("text/html")
+
+
+def test_text_bulletin_invalid_utf8_renders(text_client):
+    lsr = _text_products(text_client)["lsrindin"]["newest"]
+    r = text_client.get(lsr["page_url"])
+    assert r.status_code == 200
+    assert "LSRIND" in r.text and " damage " in r.text
+
+
+def test_text_source_deleted_404(text_client, tree):
+    zfp = _text_products(text_client)["zfpindin"]["newest"]
+    (tree.emwin / "Text" / TXT_ZFP).unlink()
+    assert text_client.get(zfp["page_url"]).status_code == 404
+    assert text_client.get(zfp["original_url"]).status_code == 404
+
+
+def test_text_source_replaced_by_escaping_symlink_404(text_client, tree):
+    pns = _text_products(text_client)["pnsindin"]["newest"]
+    path = tree.emwin / "Text" / TXT_PNS
+    path.unlink()
+    path.symlink_to(tree.outside / "secret.txt")
+    for url in (pns["page_url"], pns["original_url"]):
+        r = text_client.get(url)
+        assert r.status_code == 404
+        assert "SECRET" not in r.text
+
+
+def test_text_original_bytes_and_headers(text_client, tree):
+    for key, name in (("pmdspdmd", TXT_PMD), ("lsrindin", TXT_LSR)):
+        r = text_client.get(_text_products(text_client)[key]["newest"]["original_url"])
+        assert r.status_code == 200
+        assert r.content == (tree.emwin / "Text" / name).read_bytes()
+        assert r.headers["content-type"] == "text/plain; charset=utf-8"
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert r.headers["cache-control"] == "public, max-age=86400"
+    assert b"\r\r\n" in r.content
+
+
+def test_text_api_shapes(text_client):
+    data = text_client.get("/api/emwin/text/products").json()
+    assert set(data) == {"products"}
+    products = {p["key"]: p for p in data["products"]}
+    assert set(products) == {
+        "npwindin",
+        "afdindin",
+        "zfpindin",
+        "lsrindin",
+        "pnsindin",
+        "swody1us",
+        "pmdspdmd",
+    }
+    assert products["swody1us"] == {
+        "key": "swody1us",
+        "name": "Day 1 Convective Outlook",
+        "type": "SWO",
+        "office": "DY1",
+        "subject": "National",
+        "history_url": "/emwin/text/swody1us/",
+        "newest": {
+            "id": "20261211T111453Z-500080",
+            "issued_time": "2026-12-11T11:14:53Z",
+            "headline": "NO SEVERE THUNDERSTORM AREAS FORECAST",
+            "page_url": "/emwin/text/swody1us/20261211T111453Z-500080/",
+            "original_url": "/emwin/text/swody1us/20261211T111453Z-500080/original.txt",
+        },
+    }
+    assert products["afdindin"]["newest"]["headline"] is None
+
+    one = text_client.get("/api/emwin/text/products/npwindin?date=2026-12-11").json()
+    assert set(one) == {"product", "page", "has_more", "items"}
+    assert one["product"]["key"] == "npwindin" and one["product"]["office"] == "IND"
+    assert one["page"] == 1 and one["has_more"] is False
+    assert [i["id"] for i in one["items"]] == [
+        "20261211T084706Z-500115",
+        "20261211T084706Z-500111",
+    ]
+    assert set(one["items"][0]) == {"id", "issued_time", "headline", "page_url", "original_url"}
+    assert (
+        text_client.get("/api/emwin/text/products/npwindin?date=2026-12-10").json()["items"] == []
+    )
+
+
+def test_text_api_leaves_imagery_api_alone(text_client):
+    data = text_client.get("/api/goes-19/full-disk/products").json()
+    band = {p["key"]: p for p in data["products"]}["band-13"]
+    assert "newest" in band and "urls" in band["newest"]  # an imagery product, with images
+    assert not any("office" in p for p in data["products"])
+    one = text_client.get("/api/goes-19/full-disk/products/band-13").json()
+    assert one["items"] and "urls" in one["items"][0]
+
+
+def test_every_page_links_to_text_catalog(text_client):
+    from tests.test_readme import ROUTE_EXAMPLES
+
+    pages = [
+        url
+        for route, url in ROUTE_EXAMPLES.items()
+        if not route.startswith(("GET /api/", "GET /partials/", "GET /healthz"))
+        and not route.endswith("original.txt")
+    ]
+    assert len(pages) >= 12
+    for url in pages:
+        r = text_client.get(url)
+        assert r.status_code == 200, url
+        assert 'href="/emwin/text/"' in r.text, url
+        assert 'href="/emwin/"' in r.text, url
+
+
+def test_text_unreadable_source_404(text_client, tree):
+    pns = _text_products(text_client)["pnsindin"]["newest"]
+    path = tree.emwin / "Text" / TXT_PNS
+    path.chmod(0)
+    try:
+        assert text_client.get(pns["page_url"]).status_code == 404
+        assert text_client.get(pns["original_url"]).status_code == 404
+    finally:
+        path.chmod(0o644)
+
+
+def test_text_source_grown_past_the_limit_404(text_client, text_settings, tree):
+    """A bulletin is not stat'ed again once read, so serving applies the size limit itself."""
+    zfp = _text_products(text_client)["zfpindin"]["newest"]
+    path = tree.emwin / "Text" / TXT_ZFP
+    path.write_bytes(path.read_bytes() + b"x" * (1024 * 1024))
+    ingest(text_settings)  # another walk: the row stays ready
+    assert "zfpindin" in _text_products(text_client)
+    assert text_client.get(zfp["page_url"]).status_code == 404
+    assert text_client.get(zfp["original_url"]).status_code == 404
+
+
+def test_text_display_name_looked_up_at_render(text_client, monkeypatch):
+    from sat_datasite import naming
+
+    monkeypatch.setitem(naming.EMWIN_TEXT_TYPES, "ZFP", ("Renamed forecast", "Marine", False))
+    r = text_client.get("/emwin/text/")
+    assert "Renamed forecast (IND)" in r.text
+    marine = r.text.split('data-subject="Marine"')[1].split("</section>")[0]
+    assert 'data-product="zfpindin"' in marine
+    assert "Renamed forecast (IND)" in text_client.get("/emwin/text/zfpindin/").text
+    assert _text_products(text_client)["zfpindin"]["subject"] == "Marine"
+
+
+def test_text_type_removed_from_catalog_is_gone_from_web(text_client, monkeypatch):
+    """Before ingest restarts and deletes the rows, web already shows none of them."""
+    from sat_datasite import naming
+
+    zfp = _text_products(text_client)["zfpindin"]
+    monkeypatch.delitem(naming.EMWIN_TEXT_TYPES, "ZFP")
+    assert "zfpindin" not in TEXT_PRODUCT_RE.findall(text_client.get("/emwin/text/").text)
+    assert "zfpindin" not in _text_products(text_client)
+    for url in (zfp["history_url"], zfp["newest"]["page_url"], zfp["newest"]["original_url"]):
+        assert text_client.get(url).status_code == 404, url
+    assert text_client.get("/api/emwin/text/products/zfpindin").status_code == 404
+
+
+def test_text_urls_stable_after_rebuild(text_client, text_settings):
+    before = text_client.get("/api/emwin/text/products").json()
+    shutil.rmtree(text_settings.cache_dir)
+    ingest(text_settings)
+    after = text_client.get("/api/emwin/text/products").json()
+    assert before == after and after["products"]
+    for p in after["products"]:
+        assert text_client.get(p["newest"]["page_url"]).status_code == 200
+        assert text_client.get(p["newest"]["original_url"]).status_code == 200
+
+
+def test_text_region_removed_pages_404(text_client, text_settings):
+    zfp = _text_products(text_client)["zfpindin"]
+    ingest(text_settings.model_copy(update={"emwin_text_regions": None}))  # ingest restarted
+    assert set(_text_products(text_client)) == {"swody1us", "pmdspdmd"}
+    for url in (zfp["history_url"], zfp["newest"]["page_url"], zfp["newest"]["original_url"]):
+        assert text_client.get(url).status_code == 404, url
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/emwin/text/afdindin/",
+        "/api/emwin/text/products/afdindin",
+        "/emwin/radallak/",
+        "/api/emwin/products/radallak",
+        "/goes-19/full-disk/tpw/",
+        "/api/goes-19/full-disk/products/tpw",
+    ],
+)
+def test_absurd_page_number_is_rejected(text_client, path):
+    assert text_client.get(path + "?page=1000000").status_code == 200
+    assert text_client.get(path + "?page=99999999999999999999999").status_code == 422

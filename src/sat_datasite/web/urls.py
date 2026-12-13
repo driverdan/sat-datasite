@@ -18,6 +18,20 @@ carries the sequence number for EMWIN, e.g. ``20261120T211529Z-002141``):
     /img/emwin/{key}/{id}/{file}             derivative or original (.gif/.jpg/.png)
     /api/emwin/products/{key}/loop           loop frames as JSON
 
+EMWIN text bulletins (``{key}`` is the product ID in lower case, e.g. ``zfpindin``; ``{id}``
+always carries the sequence number):
+
+    /emwin/text/                             catalog by subject
+    /emwin/text/{key}/                       one product's history
+    /emwin/text/{key}/{id}/                  one bulletin
+    /emwin/text/{key}/{id}/original.txt      the source file
+    /api/emwin/text/products                 products as JSON
+    /api/emwin/text/products/{key}           one product's bulletins as JSON
+
+``text`` sits where an EMWIN image product key or, under ``/api/emwin/``, a sector would: the
+text page routes must be registered before ``/emwin/{key}/...`` and the text API routes before
+``/api/{sat}/{sector}/products...``.
+
 Static assets are ``/static/{name}?v={hash}``: the hash of the file's contents, so a deploy that
 changes a file changes its URL and browsers never keep a stale copy.
 
@@ -34,7 +48,7 @@ from functools import cache
 from pathlib import Path
 from urllib.parse import quote, urlencode
 
-from ..naming import emwin_image_id, ts_slug
+from ..naming import emwin_image_id, parse_emwin_text_id, ts_slug
 
 VARIANT_FILE_RE = re.compile(r"^(thumb|display)\.(\d+)\.webp$")
 ORIGINAL_FILE_RE = re.compile(r"^original\.(\d+)\.png$")
@@ -159,3 +173,40 @@ def emwin_loop_api_url(row: Mapping, end: str | None = None, frames: int | None 
 def emwin_loop_ending_at_url(row: Mapping) -> str:
     """Loop of an EMWIN row's product, ending at that row's image."""
     return emwin_loop_url(row, end=emwin_image_id(row["issued_time"], row["seq"]))
+
+
+# ---------------------------------------------------------------- EMWIN text bulletins
+
+
+def text_id(row: Mapping) -> str:
+    """URL ID of a bulletin row: ``20261211T111453Z-428726``."""
+    return emwin_image_id(row["issued_time"], row["seq"])
+
+
+def parse_text_id(bulletin_id: str) -> tuple[str, str] | None:
+    """``(issued_iso, seq)`` of a bulletin ID, or None; an ID without a sequence is malformed."""
+    return parse_emwin_text_id(bulletin_id)
+
+
+def emwin_text_catalog_url() -> str:
+    return "/emwin/text/"
+
+
+def emwin_text_product_url(row: Mapping, **params) -> str:
+    return f"/emwin/text/{quote(row['key'])}/" + _query(params)
+
+
+def emwin_text_page_url(row: Mapping) -> str:
+    return f"/emwin/text/{quote(row['key'])}/{text_id(row)}/"
+
+
+def emwin_text_original_url(row: Mapping) -> str:
+    return emwin_text_page_url(row) + "original.txt"
+
+
+def emwin_text_api_products_url() -> str:
+    return "/api/emwin/text/products"
+
+
+def emwin_text_api_product_url(row: Mapping, **params) -> str:
+    return f"/api/emwin/text/products/{quote(row['key'])}" + _query(params)

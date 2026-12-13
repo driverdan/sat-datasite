@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+{% block title %}{{ e.name }} · EMWIN text {{ e.issued_time }}{% endblock %}
+{% block content %}
+  <nav class="crumbs">
+    <a href="{{ emwin_text_catalog_url() }}">EMWIN text</a> › {{ e.subject }}
+    › <a href="{{ emwin_text_product_url(e) }}">{{ e.name }} history</a>
+  </nav>
+  <h1>{{ e.name }}</h1>
+  <p class="muted">Issued <time datetime="{{ e.issued_time }}">{{ utc_label(e.issued_time) }}</time> · sequence {{ e.seq }}
+    · <a class="original" href="{{ emwin_text_original_url(e) }}">original file</a></p>
+  {% if e.headline %}<p class="bulletin-headline">{{ e.headline }}</p>{% endif %}
+  <pre class="bulletin">{{ body }}</pre>
+  <div class="pager">
+    {% if older %}<a rel="prev" class="older" href="{{ emwin_text_page_url(older) }}">← older ({{ utc_label(older.issued_time) }})</a>{% else %}<span class="muted">no older {{ e.name }} bulletin</span>{% endif %}
+    {% if newer %}<a rel="next" class="newer" href="{{ emwin_text_page_url(newer) }}">newer ({{ utc_label(newer.issued_time) }}) →</a>{% else %}<span class="muted">no newer {{ e.name }} bulletin</span>{% endif %}
+  </div>
+{% endblock %}

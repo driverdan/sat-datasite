@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from sat_datasite import naming
 from sat_datasite.naming import (
     DERIVED_PRODUCTS,
     EMWIN_PRODUCTS,
@@ -280,3 +281,216 @@ def test_parse_emwin_text():
     assert parse_emwin_text("notes.txt") is None
     assert parse_emwin_text("A_X_C_KWIN_2026121111145_1-3-ZFPINDIN.txt") is None
     assert parse_emwin_text("A_X_C_KWIN_20261311111453_1-3-ZFPINDIN.txt") is None
+
+
+# ---------------------------------------------------------------- EMWIN text bulletins
+
+ZFP_NAME = "A_FPUS53KIND111114_C_KWIN_20261211111453_428726-3-ZFPINDIN.TXT"
+
+
+def test_parse_text_file():
+    n = naming.parse_emwin_text_file(ZFP_NAME)
+    assert n == naming.TextName("ZFPINDIN", "ZFP", "IND", "IN", "2026-12-11T11:14:53Z", "428726")
+    lower = naming.parse_emwin_text_file(ZFP_NAME.replace(".TXT", ".txt"))
+    assert lower == n
+    z = naming.parse_emwin_text_file(ZFP_NAME.replace("A_", "Z_", 1))
+    assert z == n
+    rra = "A_FPUS53KIND111114_RRA_C_KWIN_20261211111453_428726-3-ZFPINDIN.TXT"
+    assert naming.parse_emwin_text_file(rra) == n
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "notes.txt",
+        "A_FPUS53KIND111114_C_KWIN_20261211111453_428726-3-ZFPINDI.TXT",  # 7-character ID
+        "A_FPUS53KIND111114_C_KWIN_20261311111453_428726-3-ZFPINDIN.TXT",  # month 13
+        "A_FPUS53KIND111114_C_KWIN_20261211111453_428726-3-ZFPINDIN.GIF",
+    ],
+)
+def test_parse_text_file_rejects(filename):
+    assert naming.parse_emwin_text_file(filename) is None
+
+
+def test_text_product_catalog():
+    p = naming.emwin_text_product("ZFPINDIN")
+    assert (p.key, p.subject, p.office, p.national) == ("zfpindin", "Forecasts", "IND", False)
+    assert "Zone Forecast" in p.name and "IND" in p.name
+    p = naming.emwin_text_product("SWODY1US")
+    assert (p.name, p.subject, p.national) == ("Day 1 Convective Outlook", "National", True)
+    p = naming.emwin_text_product("PMDSPDMD")
+    assert (p.name, p.subject) == ("Short Range Forecast Discussion", "National")
+    p = naming.emwin_text_product("ALTEF3US")
+    assert p.subject == "National" and "EF3" in p.name
+    assert naming.emwin_text_product("NSHGRBUS").subject == "Marine"
+    assert naming.emwin_text_product("SWOWKCUS").national is False
+
+
+@pytest.mark.parametrize(
+    "product_id",
+    [
+        "NWXCANUS",
+        "QQQINDIN",
+        "SPSWXXCN",
+        "OFFN01US",
+        "ZFP",
+        # tabular forecasts and reports: left out on purpose
+        "PFMINDIN",
+        "AFMINDIN",
+        "SFTINDIN",
+        "RWRINDIN",
+        "CLIINDIN",
+        "CF6INDIN",
+        "FWFPHIPA",
+        "RFDSJUPR",
+        "SMFINDIN",
+    ],
+)
+def test_text_product_not_wanted(product_id):
+    assert naming.emwin_text_product(product_id) is None
+
+
+def test_every_catalog_subject_is_known():
+    subjects = {v[1] for v in naming.EMWIN_TEXT_TYPES.values()}
+    assert subjects == set(naming.EMWIN_TEXT_SUBJECTS) - {"National"}
+    for product_id in naming.EMWIN_TEXT_NATIONAL:
+        assert len(product_id) == 8
+
+
+def _name(product_id: str) -> str:
+    return f"A_XXUS53KXXX111114_C_KWIN_20261211111453_428726-3-{product_id}.txt"
+
+
+def test_text_wanted():
+    for product_id in ("ZFPINDIN", "SWODY1US", "PMDSPDMD", "ALTEF3US", "NSHGRBUS"):
+        assert naming.emwin_text_wanted(_name(product_id)).product_id == product_id
+    for product_id in ("SAHOURLY", "NWXCANUS", "QQQINDIN", "PFMINDIN", "FWFPHIPA", "SPSWXXCN"):
+        assert naming.emwin_text_wanted(_name(product_id)) is None
+    assert naming.emwin_text_wanted(_name("OFFN01US")) is None
+    assert naming.emwin_text_wanted("notes.txt") is None
+    assert naming.emwin_text_wanted("") is None
+
+
+def test_text_census_type():
+    assert naming.emwin_text_census_type(_name("RWRTAEFL")) == "RWR"
+    assert naming.emwin_text_census_type(_name("SAHOURLY")) is None  # LY is not a US suffix
+    assert naming.emwin_text_census_type(_name("SPSWXXCN")) is None
+    assert naming.emwin_text_census_type("notes.txt") is None
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        ("KSZ073-097-101-MOZ055>058-066>071-121200-\n", ("KS", "MO")),
+        (
+            "TXC049-081-083-095-151-235-253-267-281-307-319-327-333-399-\nOKC441-451-102100-\n",
+            ("OK", "TX"),
+        ),
+        ("LAZ000-130245-\n", ("LA",)),
+        ("GMZALL-130245-\n", ("GM",)),
+        ("MIC087-092048-\n", ("MI",)),
+        ("The forecast for INZ047 is unchanged.\n", ()),
+        ("INZ047-120400-\nMarion-\n.TODAY...Sunny.\n$$\n\nKYZ001>003-120400-\nx\n", ("IN", "KY")),
+        ("NCZ033-048>050-052-053-059-110400-\nAvery-Madison-\n", ("NC",)),
+        ("no codes at all\n", ()),
+    ],
+)
+def test_text_prefixes(body, expected):
+    assert naming.emwin_text_prefixes(body) == expected
+
+
+def test_text_prefixes_continuation_stops_at_prose():
+    # The zone line ended (no trailing time on line 1, then prose): the later code is prose.
+    body = "TXC049-081-\nSome words about OKC441-451-102100-\n"
+    assert naming.emwin_text_prefixes(body) == ("TX",)
+
+
+def test_text_headline():
+    body = (
+        "x\n\n...WINTER WEATHER ADVISORY NOW IN EFFECT UNTIL 1 PM PST THIS\nAFTERNOON...\n\nmore\n"
+    )
+    assert (
+        naming.emwin_text_headline("WSW", body)
+        == "WINTER WEATHER ADVISORY NOW IN EFFECT UNTIL 1 PM PST THIS AFTERNOON"
+    )
+    assert naming.emwin_text_headline("NPW", "...WIND ADVISORY IN EFFECT...\n") == (
+        "WIND ADVISORY IN EFFECT"
+    )
+    assert naming.emwin_text_headline("AFD", "...New AVIATION...\n") is None  # type has none
+    assert naming.emwin_text_headline("PNS", "Public Information Statement\nno dots\n") is None
+    assert naming.emwin_text_headline("PNS", "...\n......\n") is None
+    # A run that never closes before a blank line is not a headline; the next one is.
+    assert (
+        naming.emwin_text_headline("PNS", "...OPEN\nstill open\n\n...REAL ONE...\n") == "REAL ONE"
+    )
+    words = " ".join(["WIND"] * 80)
+    assert naming.emwin_text_headline("PNS", f"...{words}...\n") == words[:200]
+
+
+def test_decode_text():
+    assert naming.decode_emwin_text(b"a\r\r\nb\r\nc\n") == "a\nb\nc\n"
+    assert naming.decode_emwin_text(b"caf\xc3\xa9\r\r\n") == "café\n"
+    assert naming.decode_emwin_text(b"caf\xe9 \xff\r\r\n") == "café ÿ\n"  # not UTF-8: Latin-1
+    assert naming.decode_emwin_text(b"\x01a\x03\tb\n") == "a\tb\n"
+
+
+@pytest.mark.parametrize(
+    ("product_id", "prefixes", "regions", "national", "shown"),
+    [
+        # Region filter scenarios
+        ("SPSGSPSC", ("NC",), {"NC"}, True, True),
+        ("SPSGSPSC", ("NC",), {"SC"}, True, False),
+        ("HWOSGFMO", ("KS", "MO"), {"MO"}, True, True),
+        ("AFDINDIN", (), {"IN"}, True, True),
+        ("AFDINDIN", (), {"OH"}, True, False),
+        ("NSHGRBUS", ("LM",), {"LM"}, True, True),
+        ("CWFTAEFL", ("GM",), {"FL"}, True, False),
+        ("ZFPILNOH", ("IN", "KY"), {"KY"}, True, True),
+        # National products scenarios
+        ("SWODY1US", (), set(), True, True),
+        ("SWODY1US", (), {"IN"}, True, True),
+        ("PMDSPDMD", (), set(), True, True),
+        ("SWODY1US", (), {"IN"}, False, False),
+        ("PMDSPDMD", (), {"MD"}, False, False),
+        ("SWOWKCUS", ("LA",), {"IN"}, True, False),
+        ("SWOWKCUS", ("LA",), {"LA"}, False, True),
+        ("NWXCANUS", (), {"IN"}, True, False),
+        ("SWODY1US", ("LA",), {"LA"}, True, False),  # national IDs never take the regional path
+        ("ALTEF3US", (), set(), True, True),
+    ],
+)
+def test_text_visible(product_id, prefixes, regions, national, shown):
+    assert naming.emwin_text_visible(product_id, prefixes, frozenset(regions), national) is shown
+
+
+def test_text_prefixes_ignore_discussion_advisory_list():
+    # The end of a real AFDJAXFL: indented lists of zones under advisory, not a zone line.
+    body = "\n".join(
+        [
+            ".JAX WATCHES/WARNINGS/ADVISORIES...",
+            "FL...Flood Watch from this evening through late Monday night for ",
+            "     FLZ021-023-024-030-031-035-038-120-124-125-132-136>138-",
+            "     140-220-225-232-233-236-237-240-322-325-333-340-422-425-",
+            "     433-522-533-633.",
+            "GA...Flood Watch from this evening through late Monday night for ",
+            "     GAZ132>136-149-151>154-162-163-165-166-250-264-350-364.",
+            "MARINE...Small Craft Advisory until 10 PM EST this evening for AMZ470-",
+            "     472-474.",
+            "GAZ132>136-149-364.",
+        ]
+    )
+    assert naming.emwin_text_prefixes(body) == ()
+    assert naming.emwin_text_prefixes("GAZ132>136-\n149-131200-  \nText") == ("GA",)
+
+
+def test_text_headline_skips_one_word_section_labels():
+    # The Day 4-8 outlook has no headline, only section labels.
+    d48 = "Day 4-8 Convective Outlook\n\n...DISCUSSION...\nGulf moisture stays offshore.\n"
+    assert naming.emwin_text_headline("SWO", d48) is None
+    later = d48 + "\n...SEVERE STORMS POSSIBLE FRIDAY...\n"
+    assert naming.emwin_text_headline("SWO", later) == "SEVERE STORMS POSSIBLE FRIDAY"
+
+
+def test_decode_text_drops_controls_and_bidi_marks():
+    raw = "...WIND \u202eYROSIVDA\u202c IN\u200f EFFECT...\x85\n".encode()
+    assert naming.decode_emwin_text(raw) == "...WIND YROSIVDA IN EFFECT...\n"

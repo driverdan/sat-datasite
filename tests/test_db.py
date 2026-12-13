@@ -4,7 +4,7 @@ import pytest
 
 from sat_datasite import db
 from sat_datasite.naming import parse_image_file
-from tests.dbseed import add_emwin, add_product, add_scan
+from tests.dbseed import add_emwin, add_product, add_scan, add_text
 
 FD = ("GOES-19", "Full Disk")
 M1 = ("GOES-19", "Mesoscale 1")
@@ -71,7 +71,7 @@ def test_migration_3_renames_composites(tmp_path):
         c.execute("UPDATE products SET display_name = ? WHERE id = ?", (old, pid))
         keys[filename] = c.execute("SELECT key FROM products WHERE id = ?", (pid,)).fetchone()[0]
 
-    assert db.migrate(c) == 3
+    assert db.migrate(c) == len(db.MIGRATIONS)
 
     rows = {
         r["src_relpath"].rsplit("/", 1)[1]: (r["key"], r["display_name"])
@@ -84,7 +84,8 @@ def test_migration_3_renames_composites(tmp_path):
     assert rows["abi_ABI_False_Color.png"][1] == "False Color"
     assert rows["abi_abi_lowercase.png"][1] == "abi lowercase"
     assert rows["abi_Cloud_Top_IR.png"][1] == "Cloud Top IR"
-    assert [r[0] for r in c.execute("SELECT version FROM schema_version")] == [1, 2, 3]
+    versions = [r[0] for r in c.execute("SELECT version FROM schema_version")]
+    assert versions == list(range(1, len(db.MIGRATIONS) + 1))
 
 
 def _migrate_in_child(path, barrier):
@@ -408,3 +409,73 @@ def test_emwin_loop_frames_lrit(conn):
         add_emwin(conn, "pac24_latestBW", t, "", source="lrit")
     rows = db.emwin_loop_frames(conn, "lrit-pac24", end=("2026-11-20T06:00:00Z", ""), limit=24)
     assert [r["issued_time"] for r in rows] == ["2026-11-20T06:00:00Z", "2026-11-20T00:00:00Z"]
+
+
+# ------------------------------------------------------------------ EMWIN text queries
+
+
+def test_migration_4_adds_text_table_to_a_version_3_database(tmp_path):
+    c = db.connect(tmp_path / "index.sqlite3")
+    c.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+    for number, sql in enumerate(db.MIGRATIONS[:3], start=1):
+        for statement in db._split_sql(sql):
+            c.execute(statement)
+        c.execute("INSERT INTO schema_version (version) VALUES (?)", (number,))
+    add_emwin(c, "RADALLAK", T, "002141")
+    assert db.migrate(c) == len(db.MIGRATIONS)
+    assert c.execute("SELECT COUNT(*) FROM emwin_text").fetchone()[0] == 0
+    assert c.execute("SELECT COUNT(*) FROM emwin_images").fetchone()[0] == 1  # untouched
+    add_text(c, "ZFPINDIN", "2026-12-11T11:14:53Z", "428726")
+    with pytest.raises(Exception, match="UNIQUE"):
+        add_text(c, "ZFPINDIN", "2026-12-11T11:14:53Z", "428726")
+    c.close()
+
+
+W = "2026-12-11T08:47:06Z"
+
+
+@pytest.fixture
+def text(conn):
+    add_text(conn, "WSWMFROR", W, "421240", headline="LATER")
+    add_text(conn, "WSWMFROR", W, "421236", headline="EARLIER")
+    add_text(conn, "WSWMFROR", "2026-12-11T10:00:00Z", "430000", status="pending")
+    add_text(conn, "WSWMFROR", "2026-12-11T09:00:00Z", "425000", status="hidden")
+    add_text(conn, "WSWMFROR", "2026-12-11T08:00:00Z", "420000", status="error")
+    add_text(conn, "WSWMFROR", "2026-12-10T08:00:00Z", "300000")
+    add_text(conn, "ZFPINDIN", "2026-12-11T11:14:53Z", "428726")
+    add_text(conn, "AFDINDIN", "2026-12-11T11:00:00Z", "428000", status="hidden")
+    return conn
+
+
+def test_text_history_orders_same_time_pair_by_seq(text):
+    rows = db.list_text(text, "wswmfror")
+    assert [(r["issued_time"], r["seq"]) for r in rows] == [
+        (W, "421240"),
+        (W, "421236"),
+        ("2026-12-10T08:00:00Z", "300000"),
+    ]  # pending, hidden and error rows never appear
+    assert [r["seq"] for r in db.list_text(text, "wswmfror", date="2026-12-10")] == ["300000"]
+    assert [r["seq"] for r in db.list_text(text, "wswmfror", limit=1, offset=1)] == ["421236"]
+
+
+def test_text_neighbor_steps_through_same_time_pair(text):
+    newer = db.text_neighbor(text, "wswmfror", W, "421236", "newer")
+    assert (newer["issued_time"], newer["seq"]) == (W, "421240")
+    assert db.text_neighbor(text, "wswmfror", W, "421240", "newer") is None  # hidden, pending
+    assert db.text_neighbor(text, "wswmfror", W, "421236", "older")["seq"] == "300000"
+
+
+def test_text_index_and_lookup_visible_only(text):
+    index = {
+        r["key"]: (r["issued_time"], r["seq"], r["headline"]) for r in db.text_product_index(text)
+    }
+    assert index == {
+        "wswmfror": (W, "421240", "LATER"),
+        "zfpindin": ("2026-12-11T11:14:53Z", "428726", None),
+    }  # afdindin has only a hidden bulletin
+    assert db.get_text(text, "wswmfror", W, "421236")["headline"] == "EARLIER"
+    assert db.get_text(text, "wswmfror", "2026-12-11T09:00:00Z", "425000") is None
+    assert db.newest_text(text, "wswmfror")["seq"] == "421240"
+    assert db.newest_text(text, "afdindin") is None
+    row = db.get_text(text, "zfpindin", "2026-12-11T11:14:53Z", "428726")
+    assert (row["type"], row["office"], row["suffix"]) == ("ZFP", "IND", "IN")

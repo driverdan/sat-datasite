@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -13,6 +14,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # About a century: anything larger is a mistake, and far larger values overflow date maths.
 MAX_RETENTION_DAYS = 36500
+TEXT_REGION_RE = re.compile(r"[A-Z]{2}")
 
 
 class ConfigError(Exception):
@@ -45,6 +47,10 @@ class Settings(BaseSettings):
     stale_minutes_emwin: float = 45
     # Days of SatDump output to keep. Unset: nothing is ever deleted from the data directory.
     retention_days: float | None = None
+    # EMWIN text bulletins (change add-emwin-text). Regions are two-letter zone-code
+    # prefixes, comma separated: US states and marine areas. National products are separate.
+    emwin_text_regions: str | None = None
+    emwin_text_national: bool = True
 
     @field_validator("ingest_workers", "thumb_size", "display_size", "health_stale_passes")
     @classmethod
@@ -61,6 +67,14 @@ class Settings(BaseSettings):
             return None
         return v
 
+    @field_validator("emwin_text_national", mode="before")
+    @classmethod
+    def _empty_is_default(cls, v):
+        """``SATDS_EMWIN_TEXT_NATIONAL=`` in an env file means the default, on."""
+        if isinstance(v, str) and not v.strip():
+            return True
+        return v
+
     @field_validator("delete_guard_fraction")
     @classmethod
     def _fraction(cls, v: float) -> float:
@@ -75,6 +89,21 @@ class Settings(BaseSettings):
     @property
     def default_product_keys(self) -> list[str]:
         return [k.strip() for k in self.default_products.split(",") if k.strip()]
+
+    @property
+    def emwin_text_region_entries(self) -> list[str]:
+        """The regions setting as written, upper-cased, without spaces or empty entries."""
+        raw = self.emwin_text_regions or ""
+        return [e.strip().upper() for e in raw.split(",") if e.strip()]
+
+    @property
+    def emwin_text_region_set(self) -> frozenset[str]:
+        return frozenset(self.emwin_text_region_entries)
+
+    @property
+    def emwin_text_enabled(self) -> bool:
+        """False only with no region and national products off: ``EMWIN/Text/`` is then left alone."""
+        return bool(self.emwin_text_region_set) or self.emwin_text_national
 
     def stale_minutes(self, satellite: str, sector: str) -> float:
         """Staleness threshold for a satellite/sector pair."""
@@ -122,6 +151,17 @@ def validate_settings(settings: Settings, role: Literal["web", "ingest"]) -> Non
             raise ConfigError(
                 f"SATDS_RETENTION_DAYS: retention is enabled but the data directory {data} is "
                 "not writable; mount it read-write or unset SATDS_RETENTION_DAYS"
+            )
+    for entry in settings.emwin_text_region_entries:
+        if not TEXT_REGION_RE.fullmatch(entry):
+            raise ConfigError(
+                f"SATDS_EMWIN_TEXT_REGIONS: {entry!r} is not a region; use two-letter codes "
+                "such as IN,OH,LM"
+            )
+        if entry == "US":
+            raise ConfigError(
+                "SATDS_EMWIN_TEXT_REGIONS: US is not a region; national products are switched "
+                "with SATDS_EMWIN_TEXT_NATIONAL"
             )
     if not _writable_dir(settings.cache_dir):
         raise ConfigError(f"SATDS_CACHE_DIR: cache directory {settings.cache_dir} is not writable")
