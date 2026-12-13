@@ -68,3 +68,39 @@ def test_unwritable_cache_dir(tmp_path):
             validate_settings(s, role="web")
     finally:
         ro.chmod(0o700)
+
+
+# ------------------------------------------------------------------ retention period
+
+
+def test_retention_unset_by_default(monkeypatch):
+    assert Settings().retention_days is None
+    monkeypatch.setenv("SATDS_RETENTION_DAYS", "")
+    assert Settings().retention_days is None  # "SATDS_RETENTION_DAYS=" in an env file
+    monkeypatch.setenv("SATDS_RETENTION_DAYS", "30")
+    assert Settings().retention_days == 30
+
+
+@pytest.mark.parametrize("value", ["0", "0.5", "-3", "nan", "inf", "36501", "10000000", "1e9"])
+@pytest.mark.parametrize("role", ["web", "ingest"])
+def test_retention_period_must_be_at_least_a_day(tmp_path, monkeypatch, value, role):
+    monkeypatch.setenv("SATDS_RETENTION_DAYS", value)
+    s = _settings(tmp_path)
+    (s.data_dir / "IMAGES").mkdir()
+    with pytest.raises(ConfigError, match="SATDS_RETENTION_DAYS"):
+        validate_settings(s, role=role)
+
+
+def test_retention_needs_a_writable_data_dir_for_ingest_only(tmp_path):
+    s = _settings(tmp_path, retention_days=30)
+    (s.data_dir / "IMAGES").mkdir()
+    validate_settings(s, role="ingest")  # writable: fine
+    s.data_dir.chmod(0o500)
+    try:
+        with pytest.raises(ConfigError, match="SATDS_RETENTION_DAYS.*not writable"):
+            validate_settings(s, role="ingest")
+        validate_settings(s, role="web")  # web never deletes
+        # Without a period, a read-only data directory is fine for ingest too.
+        validate_settings(_settings(tmp_path), role="ingest")
+    finally:
+        s.data_dir.chmod(0o700)

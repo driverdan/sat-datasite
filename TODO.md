@@ -19,10 +19,12 @@ These are already in the SatDump output. Each is a candidate for its own change.
 
 ## Operations
 
-- [ ] **Retention policy:** nothing deletes old SatDump output. At about 5.5 GB/day with 1.3 TB free (as of 2026-12-11), the disk fills in roughly 7–8 months.
-  - EMWIN and LRIT add about 160 MB/day of source (4.4 GB as of 2026-12-11). Their derivatives are about 65% of source size, far more than imagery's ~4%, because palette displays are lossless WebP (Himawari's palette photos are the costliest). Estimated ~2.3 GB of EMWIN derivatives for the current archive.
-  - Decide what to keep and for how long, and whether this app or a separate job does the deleting.
-  - The app already removes derivatives when their source disappears. Bulk deletions go through the delete guard (`SATDS_DELETE_GUARD_FRACTION`).
+- [x] **Retention policy:** done in the OpenSpec change `add-retention-prune`. With `SATDS_RETENTION_DAYS` set, ingest deletes SatDump output older than that once a day, along with its index entries and derivatives. It is off by default. At 30 days the archive settles at about 185 GB (it grew by about 6.2 GB/day).
+  - [ ] Different periods per kind of data. Full Disk composites are about 71% of the archive and can be regenerated from the bands, so a shorter period for them alone would let everything else last several times longer.
+  - [ ] Keep derivatives after their sources are gone. Derivatives are about 4% of imagery source size, so the site could stay browsable for years without the originals. This reverses the "Removal of deleted sources" requirement, and a lost cache volume would then be unrecoverable.
+  - [ ] The walk lists `EMWIN/Text/` on every pass, and that folder gains about 24k bulletins a day (about 730k at 30 days). Skip it in `_walk_emwin` if passes slow down; retention does its own listing.
+  - [ ] Not verified: that SatDump recreates a satellite, sector or EMWIN folder that prune removed after it sat empty for a whole period.
+  - EMWIN and LRIT add about 160 MB/day of source. Their derivatives are about 65% of source size, far more than imagery's ~4%, because palette displays are lossless WebP (Himawari's palette photos are the costliest).
 
 ## Public hosting
 

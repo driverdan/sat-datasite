@@ -233,6 +233,10 @@ EMWIN_ROOT = "EMWIN"
 EMWIN_FILE_RE = re.compile(
     r"^Z_[A-Z0-9]{6}[A-Z]{4}\d{6}_C_KWIN_(\d{14})_(\d{6})-\d-([A-Z0-9]+)\.(GIF|JPG|PNG)$"
 )
+# Text bulletins: EMWIN/Text/<X>_<...>_C_KWIN_<YYYYMMDDhhmmss>_<seq>-<prio>-<ID>.txt or .TXT.
+# Most start with A_, a few with Z_. They are never indexed; retention expires them by name.
+EMWIN_TEXT_DIR = "Text"
+EMWIN_TEXT_RE = re.compile(r"^.+_C_KWIN_(\d{14})_.+\.(?:txt|TXT)$")
 LRIT_FILE_RE = re.compile(r"^(\d{14})-([A-Za-z0-9][A-Za-z0-9_]*)\.lrit\.gif$")
 EMWIN_IMAGE_ID_RE = re.compile(r"^(\d{8}T\d{6}Z)(?:-(\d{6}))?$")
 
@@ -346,6 +350,27 @@ def parse_emwin_file(filename: str) -> EmwinName | None:
     if issued is None:
         return None
     return EmwinName("emwin", m.group(3), issued, m.group(2), m.group(4).lower())
+
+
+def iso_from_stamp(digits: str) -> str | None:
+    """ISO UTC time of a 14-digit ``YYYYMMDDhhmmss`` stamp, or None if it is not a real time."""
+    return _iso_from_14(digits)
+
+
+def emwin_text_stamp(filename: str) -> str | None:
+    """The 14-digit KWIN stamp of an ``EMWIN/Text/`` bulletin name, not validated as a date.
+
+    Cheap enough for the hundreds of thousands of bulletins a listing returns; digits of
+    equal length order like the times they spell.
+    """
+    m = EMWIN_TEXT_RE.match(filename)
+    return m.group(1) if m else None
+
+
+def parse_emwin_text(filename: str) -> str | None:
+    """ISO UTC time of an ``EMWIN/Text/`` bulletin, or None if the name carries no valid time."""
+    stamp = emwin_text_stamp(filename)
+    return _iso_from_14(stamp) if stamp else None
 
 
 def parse_lrit_file(filename: str) -> EmwinName | None:

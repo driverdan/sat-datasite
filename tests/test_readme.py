@@ -18,6 +18,8 @@ def _settings_rows() -> dict[str, str]:
 
 
 def _fmt(value) -> str:
+    if value is None:
+        return "unset"  # an empty pair of backticks would render literally
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
     return str(value)

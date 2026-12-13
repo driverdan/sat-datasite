@@ -18,8 +18,9 @@ openspec validate <change> --strict       # validate planning artifacts
 
 | Path | Role |
 |---|---|
-| `src/sat_datasite/naming.py` | **The only place that knows SatDump's path and filename formats.** Scan dir regex, band/composite patterns (`IMAGES/`), the L2 derived-product pattern and table (`L2/`), the root → parser map, ABI band table, LUT lookup, slug and key rules, timestamp conversions. Also the EMWIN and LRIT filename patterns, the EMWIN product/subject catalog (`EMWIN_PRODUCTS`, `emwin_product`) and EMWIN image IDs. |
-| `src/sat_datasite/ingest.py` | Walk → diff → index update (with delete guard) → job queue → process pool → results. Also startup recovery and `ingest_health`. Two job tables share one lifecycle: `products` (imagery, L2) and `emwin_images` (EMWIN, LRIT charts); a `Job` names its `table`. |
+| `src/sat_datasite/naming.py` | **The only place that knows SatDump's path and filename formats.** Scan dir regex, band/composite patterns (`IMAGES/`), the L2 derived-product pattern and table (`L2/`), the root → parser map, ABI band table, LUT lookup, slug and key rules, timestamp conversions. Also the EMWIN and LRIT filename patterns, the `EMWIN/Text/` bulletin pattern (used only by retention), the EMWIN product/subject catalog (`EMWIN_PRODUCTS`, `emwin_product`) and EMWIN image IDs. |
+| `src/sat_datasite/ingest.py` | Walk → diff → index update (with delete guard) → job queue → process pool → results. Also startup recovery and `ingest_health`. Two job tables share one lifecycle: `products` (imagery, L2) and `emwin_images` (EMWIN, LRIT charts); a `Job` names its `table`. Also the daily retention prune (`prune_if_due`), which applies what `retention.py` selects. |
+| `src/sat_datasite/retention.py` | Retention: `select_expired()` lists what is past `SATDS_RETENTION_DAYS` (pure: no DB, no deletion), plus the two deletion helpers. The only code that deletes from the data directory. |
 | `src/sat_datasite/derivatives.py` | Runs in worker processes: decode, colorize derived products, resize, atomic WebP write (lossless display for palette sources). No DB access. |
 | `src/sat_datasite/db.py` | Connection helper, append-only `MIGRATIONS`, and all read queries. |
 | `src/sat_datasite/status.py` | SatDump `/api` client (2 s timeout, 5 s cache) and per-sector freshness. |
@@ -30,11 +31,19 @@ openspec validate <change> --strict       # validate planning artifacts
 
 ## Invariants: don't break these
 
-- **Never write to the data directory.** It's SatDump's live archive, mounted read-only in Docker. All output goes under `SATDS_CACHE_DIR`.
+- **Never create, modify or move anything in the data directory.** It's SatDump's live archive. All output goes under `SATDS_CACHE_DIR`.
+  - **Only the retention prune deletes from it** (`retention.py`, called from `Ingestor.prune_if_due`), and only when `SATDS_RETENTION_DAYS` is set. Don't add a second code path that deletes source files. The mount is read-write in Docker so that prune can work; web never writes to it (`tests/test_data_dir_untouched.py`).
+  - **Prune's safety rules:**
+    - Age comes from the name (scan start time, KWIN timestamp), never from mtime. The one exception is an empty directory with no time in its name, which goes when its mtime is past the cutoff and no index row refers to it.
+    - The reference time is the earlier of the clock and the newest `IMAGES/` scan.
+    - Nothing is pruned when `IMAGES/` can't be listed.
+    - Links are never descended, at any level.
+    - `IMAGES/`, `L2/` and `EMWIN/` themselves are never removed.
 - **Only the main ingest process writes to the database.** Workers return a `JobResult`, and the main process records it. Web opens read connections only (`create=False`), except for `migrate()` at startup.
 - **URLs never contain internal IDs.** Pages and images are addressed by satellite slug, sector slug, product key and scan timestamp, in that order (product first, timestamp last): `/{sat}/{sector}/{key}/{ts}/` and `/img/{sat}/{sector}/{key}/{ts}/…`. `(sat, sector, key, ts)` names one product across both roots, because band/composite files only parse under `IMAGES/` and derived ones only under `L2/`. Image URLs carry `src_mtime_ns` as their version. Build URLs only through `web/urls.py`.
 - **A product is visible only when `status = 'ready'`.** A row becomes ready only after both derivatives are fully written (`*.tmp`, then `os.replace`). Don't add any other path to visibility.
 - **Migrations are append-only.** Add a new entry to `db.MIGRATIONS`; never edit an applied one. Both processes run `migrate()` concurrently under `BEGIN IMMEDIATE`.
+- **Prune removes its own index rows; the delete guard is never relaxed for it.** Per unit (one scan directory or one flat file) the order is source, then rows whose source is known to be gone (`retention.is_gone`: `lstat` says not found; any other error counts as still there), then derivatives. A crash leaves at most one unit for the guarded removal below. A prune step returns `done`, `more` (a per-pass limit hit; the next pass continues) or `blocked`; `last_prune_at` in `ingest_state` is written on `done` only, and an entry that fails to delete is not retried until the next daily prune.
 - **Removals go through the delete guard** in `Ingestor.update_index`. It works per walk root (`IMAGES/`, `L2/`; a row's root is the first segment of its scan's `dir_relpath`). Never delete index rows for a root, satellite or sector whose directory wasn't listed successfully in the current pass.
   - EMWIN rows are guarded per directory (`emwin_images.dir_relpath`: each `EMWIN/<folder>`, and `IMAGES` for LRIT charts). Both the listing check and the bulk-removal fraction apply to each directory on its own, separately from imagery. An empty-but-listed `IMAGES/` is caught only by that fraction.
 - **Link static assets only through `urls.static_url()`** (`/static/{name}?v={content hash}`). A bare `/static/...` URL lets browsers keep the old file after a deploy.
@@ -65,7 +74,9 @@ These are why the code looks the way it does. Don't "simplify" them away.
 - **Derived derivatives are colorized** with SatDump's LUTs, vendored in `src/sat_datasite/web/static/lut/` (see the `NOTICE` there; GPL-3.0). That one copy is used by the workers and served as the color scale on the image page.
   - Colorize at full resolution, *then* resize. Value 0 becomes transparent. Colorized images resample with BOX, not Lanczos, which rings at no-data edges.
   - A derivative's version is only the source mtime. **Changing a LUT doesn't regenerate existing derivatives:** delete the `derived` products' derivatives (or the cache) to recolor.
-- **EMWIN images live in flat folders,** `EMWIN/{GOES,Himawari,Meteosat,NWS}/Z_<TTAAii><CCCC><DDHHMM>_C_KWIN_<YYYYMMDDhhmmss>_<seq>-<prio>-<PRODUCTID>.{GIF,JPG,PNG}`, about 30k images over 40 product IDs. `EMWIN/Text/` holds about 51k bulletins, which are ignored (matched by name, never stat'ed).
+- **EMWIN images live in flat folders,** `EMWIN/{GOES,Himawari,Meteosat,NWS}/Z_<TTAAii><CCCC><DDHHMM>_C_KWIN_<YYYYMMDDhhmmss>_<seq>-<prio>-<PRODUCTID>.{GIF,JPG,PNG}`, about 30k images over 40 product IDs. `EMWIN/Text/` holds text bulletins, which are never indexed (matched by name, never stat'ed) but are expired by retention.
+    - They arrive at about 24k a day (96k after five days, as of 2026-12-13), named `<X>_<…>_C_KWIN_<YYYYMMDDhhmmss>_<seq>-<prio>-<ID>.txt` or `.TXT`. `<X>` is `A` for nearly all and `Z` for a few.
+    - The walk lists this folder on every pass, so its size is a cost to watch.
   - **The WMO `DDHHMM` repeats every 12 hours.** The image time is the 14-digit KWIN timestamp.
   - **About 2% of files share a product and KWIN time but are different images** (e.g. radar valid 21:08 vs 21:12). Only the 6-digit sequence number differs: it's under 100 apart within a pair and wraps at 10⁶ across days. That's why EMWIN image IDs always carry it (`20261120T211529Z-002141`) and the table is unique on `(key, issued_time, seq)`.
   - Modes are P (GIF), RGB (JPG) and RGB/RGBA (PNG), single-frame, at most 2,200×1,700. Files arrive whole, 0–25 min after the KWIN time.
@@ -79,6 +90,10 @@ These are why the code looks the way it does. Don't "simplify" them away.
 - **Use `InlineExecutor`** (`executor_factory=lambda n: InlineExecutor()`) to run jobs in-process. Use the real `process_pool_factory` only for pool/crash tests. Job functions passed to a real pool must be top-level and picklable.
 - **Fixture tree.** `build_tree()` gives all files `OLD_MTIME`, so they're settled at `NOW`. It covers a truncated PNG, a symlink that escapes the data root, a `_1.png` duplicate, `product.cbor`, a non-conforming directory, `Unknown/`, a non-matching loose `abc.lrit.gif`, 500² Mesoscale images and RGBA composites. Its `L2/` tree has TPW at a start time shared with an imagery scan, ACHA and an unknown `XYZ` at an L2-only start time, `product.cbor` and a misplaced band file. Expected imagery counts: 13 product files, 12 ready, 1 error.
   - Its `EMWIN/` tree has a `RADALLAK` pair with the same KWIN time but different sequence numbers, a palette GIF with transparency, a truncated GIF, `IMGFNT00` and `IMGFNT06` (one product), an unknown-ID RGBA PNG, a symlink that escapes the data root, an RGB JPG in `GOES/`, a `Text/` bulletin and a non-matching file. `IMAGES/` also holds one valid LRIT chart. Expected EMWIN counts (`emwin_images`): 10 indexed (9 EMWIN, 1 LRIT), 9 ready, 1 error; 6 visible products in 5 subjects.
+- **Retention tests.** `build_tree()` can't produce an expired scan: all its scans fall within one hour on 2026-12-11, and the reference time is capped at the newest one. Use `add_old_data(tree)` with `RETAIN_NOW` as the clock and a 30-day period (cutoff 2026-11-11T10:30:20Z). It adds 5 product files, 3 Meteosat images, 1 LRIT chart and 1 bulletin, and leaves `build_tree()`'s counts alone.
+  - Directory mtimes are real wall-clock times. Set every one a test depends on with `os.utime`.
+  - Lower `ingest.PRUNE_MAX_SCAN_DIRS_PER_PASS` and `PRUNE_MAX_FILES_PER_PASS` with `monkeypatch` to test the per-pass limits.
+  - After `chmod`-ing a fixture directory, restore its original mode before comparing a `snapshot()`.
 - **Status mocking.** Mock SatDump with `respx`. `TestClient` traffic doesn't go through respx, so don't add pass-through routes.
 - **The README is tested.** `tests/test_readme.py` fails if the settings table drifts from `Settings`, or if a documented route has no example or doesn't respond. When you add a setting or a route, update the README table, and for routes, `ROUTE_EXAMPLES`.
 

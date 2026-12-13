@@ -4,7 +4,7 @@ A web viewer for GOES imagery decoded by [SatDump](https://github.com/SatDump/Sa
 
 It has two processes, built from one Docker image:
 
-- **ingest** watches the SatDump output directory, which is mounted read-only. It indexes image products (`IMAGES/`) and, when present, Level 2 derived products (`L2/`: cloud top height and temperature, stability, precipitable water, sea and land surface temperature) in SQLite, and writes web-sized WebP derivatives to a cache volume. Derived products are 8-bit grayscale data, so their derivatives are colorized with SatDump's color tables (vendored in `src/sat_datasite/web/static/lut/`, GPL-3.0; see the `NOTICE` there).
+- **ingest** watches the SatDump output directory. It indexes image products (`IMAGES/`) and, when present, Level 2 derived products (`L2/`: cloud top height and temperature, stability, precipitable water, sea and land surface temperature) in SQLite, and writes web-sized WebP derivatives to a cache volume. It never changes the SatDump output, except to delete what is older than the [retention period](#retention) when you set one. Derived products are 8-bit grayscale data, so their derivatives are colorized with SatDump's color tables (vendored in `src/sat_datasite/web/static/lut/`, GPL-3.0; see the `NOTICE` there).
 - **web** serves the pages, the image files and a JSON API. It also shows live receiver status from SatDump's built-in HTTP server.
 
 ## Configuration
@@ -14,7 +14,7 @@ All settings are environment variables with the `SATDS_` prefix.
 <!-- settings-table:start -->
 | Variable | Default | Meaning |
 |---|---|---|
-| `SATDS_DATA_DIR` | `/data` | SatDump output directory (the one that contains `IMAGES/` and, optionally, `L2/`). Mounted read-only. |
+| `SATDS_DATA_DIR` | `/data` | SatDump output directory (the one that contains `IMAGES/` and, optionally, `L2/`). Mounted read-write so that retention can delete from it; nothing is ever created or changed there. |
 | `SATDS_CACHE_DIR` | `/cache` | Writable directory for derivatives (`<cache>/derivatives`). |
 | `SATDS_DB_PATH` | `/cache/index.sqlite3` | SQLite index database. |
 | `SATDS_SATDUMP_STATUS_URL` | `http://host.docker.internal:8080/api` | SatDump `--http_server` status endpoint. Never shown to clients. |
@@ -28,6 +28,7 @@ All settings are environment variables with the `SATDS_` prefix.
 | `SATDS_DISPLAY_SIZE` | `2048` | Longest edge of display images, in pixels. |
 | `SATDS_DEFAULT_PRODUCTS` | `abi-false-color,band-13,band-2` | Product keys, in fallback order, shown on the overview. |
 | `SATDS_DELETE_GUARD_FRACTION` | `0.1` | Skip removals in a pass that would remove more than this fraction of indexed products. |
+| `SATDS_RETENTION_DAYS` | `unset` | Days of SatDump output to keep, from 1 to 36500. When unset or empty, nothing is ever deleted. See [Retention](#retention). |
 | `SATDS_HEALTH_STALE_PASSES` | `8` | Ingest is unhealthy if no pass has completed within this many poll intervals. |
 | `SATDS_STALE_MINUTES_FULL_DISK` | `90` | A Full Disk feed is stale after this many minutes without a new file. |
 | `SATDS_STALE_MINUTES_MESOSCALE` | `45` | A Mesoscale feed is stale after this many minutes without a new file. |
@@ -117,7 +118,9 @@ When source files disappear (for example after you delete old SatDump output), i
 - the root (`IMAGES/` or `L2/`), or the satellite/sector directory holding them in that root, is missing or unreadable (only that root's or sector's products are kept), or
 - more than `SATDS_DELETE_GUARD_FRACTION` (default 10%) of indexed products would be removed at once (then nothing is removed).
 
-When this happens, the log shows `delete guard: N of M indexed products are missing ...`. If the deletion was intentional, allow it for one run:
+Retention never trips the guard: it removes the index entries of what it deletes itself, however many that is.
+
+When the guard does skip removals, the log shows `delete guard: N of M indexed products are missing ...`. If the deletion was intentional, allow it for one run:
 
 ```sh
 docker compose stop ingest
@@ -125,10 +128,44 @@ docker compose run --rm -e SATDS_DELETE_GUARD_FRACTION=1 ingest ingest --once
 docker compose start ingest
 ```
 
+### Retention
+
+SatDump never deletes its output, so the archive grows until the disk is full (about 6 GB a day on the reference station). Set `SATDS_RETENTION_DAYS` in `.env` to have ingest delete what is older:
+
+```sh
+SATDS_RETENTION_DAYS=30
+```
+
+**Deletion is permanent.** There is no trash directory and no dry run. Retention is off until you set the variable.
+
+Once a day, ingest deletes:
+
+- scan directories under `IMAGES/` and `L2/` whose start time is past the period, with everything in them;
+- EMWIN images, LRIT charts and `EMWIN/Text/` bulletins whose time is past the period;
+- empty directories under `IMAGES/`, `L2/` and `EMWIN/` (a satellite, a sector, an EMWIN folder, `IMAGES/Unknown/`) that have not changed for longer than the period.
+
+It never deletes `IMAGES/`, `L2/` or `EMWIN/` themselves, anything under `DCS/` or `Admin Messages/`, or a file or non-empty directory whose name carries no time. It doesn't follow symbolic links. The index entries and derivatives of deleted files go in the same step.
+
+How age is measured:
+
+- **From the name, not the file date.** A scan's age is its start time; an EMWIN file's age is its KWIN timestamp. A file that arrived late expires with its scan.
+- **Against the newest scan, not only the clock.** The reference time is the earlier of the system clock and the newest scan under `IMAGES/`. If the receiver has been down for weeks, the last `SATDS_RETENTION_DAYS` days of data are kept, and a clock that jumps ahead deletes nothing extra.
+- **Nothing is deleted while `IMAGES/` can't be listed.** That includes an `IMAGES/` that is a symbolic link: retention never follows links, at any level.
+
+The first prune runs on the first pass after you enable it, and the next one 24 hours after that one finished. A pass deletes at most 50 scan directories and 20,000 files, so a large backlog is spread over consecutive passes while new images keep being indexed. Each pass that deletes something logs a line like:
+
+```
+prune: cutoff=2026-11-14T16:00:21Z removed scan_dirs=50 (files=412) flat_files=0 empty_dirs=0 | index products=398 emwin_images=0 derivatives=796 | failed=0 | more remains
+```
+
+An entry that can't be deleted is named in a warning, stays in the index, and is tried again the next day.
+
+Ingest refuses to start if retention is set and the data directory isn't writable, for example when it is mounted read-only.
+
 ### Reset
 
 ```sh
-docker compose down -v     # removes the index and derivatives volume; source data is never touched
+docker compose down -v     # removes the index and derivatives volume; this never touches source data
 docker compose up -d       # rebuilds everything; page and image URLs stay the same
 ```
 

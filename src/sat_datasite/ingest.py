@@ -8,10 +8,14 @@ Design notes (see openspec design D3-D7):
 - A file is eligible once its mtime is older than ``settle_seconds``.
 - Decoding/encoding runs in a process pool; only this process writes to the database.
 - Removals are guarded against a missing/empty mount (D5), per walk root.
+- With a retention period set, a daily prune deletes expired SatDump output and removes its
+  own index rows and derivatives, so the guard never sees those deletions (change
+  add-retention-prune). It is the only code that deletes from the data directory.
 """
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 import signal
@@ -25,7 +29,7 @@ from multiprocessing import get_context
 from pathlib import Path
 from typing import Callable
 
-from . import db
+from . import db, retention
 from .config import Settings
 from .derivatives import Job, JobResult, make_derivatives
 from .naming import (
@@ -53,6 +57,13 @@ MAX_WORKER_DEATHS = 3
 JOB_TABLES = ("products", "emwin_images")
 RETRY_BASE_SECONDS = 60
 SHUTDOWN_GRACE_SECONDS = 20
+# Retention prune (change add-retention-prune, design D7). The two limits bound what one pass
+# deletes: a Full Disk scan directory averages about 174 MB, a text bulletin a few kB.
+PRUNE_INTERVAL_SECONDS = 86400
+PRUNE_MAX_SCAN_DIRS_PER_PASS = 50
+PRUNE_MAX_FILES_PER_PASS = 20_000
+PRUNE_MAX_WARNINGS = 20
+PRUNE_DONE, PRUNE_MORE, PRUNE_BLOCKED = "done", "more", "blocked"
 
 
 # ------------------------------------------------------------------ walking
@@ -253,6 +264,22 @@ class PassStats:
     seconds: float = 0.0
 
 
+@dataclass
+class PruneStats:
+    scan_dirs: int = 0
+    scan_files: int = 0  # entries removed inside those scan directories
+    files: int = 0  # flat files: EMWIN images, LRIT charts, text bulletins
+    empty_dirs: int = 0
+    products: int = 0
+    emwin_images: int = 0
+    derivatives: int = 0
+    failed: int = 0
+
+    @property
+    def any(self) -> bool:
+        return any(vars(self).values())
+
+
 class Ingestor:
     def __init__(
         self,
@@ -278,6 +305,11 @@ class Ingestor:
         self.last_walk: WalkResult | None = None
         # EMWIN files skipped by UNIQUE(key, issued_time, seq), warned about once per process
         self._emwin_conflicts: set[str] = set()
+        # Retention: paths that could not be deleted in the prune under way (not retried until
+        # the next daily prune), and whether that prune has deleted or failed anything yet.
+        self._prune_failed: set[str] = set()
+        self._prune_active = False
+        self._prune_blocked_logged = False
         self.recover()
         self.refresh_emwin_keys()
 
@@ -781,6 +813,246 @@ class Ingestor:
             (res.width, res.height, rels["thumb"], rels["display"], job.product_id),
         )
 
+    # ---------------------------------------------------------- retention prune
+
+    def prune_due(self) -> bool:
+        if self.settings.retention_days is None:
+            return False
+        value = db.get_state(self.conn, "last_prune_at")
+        if value is None:
+            return True
+        last, now = float(value), self.clock()
+        # A last prune in the future means the clock went back: do not wait for it to catch up.
+        return now - last >= PRUNE_INTERVAL_SECONDS or last > now
+
+    def prune_if_due(self) -> str | None:
+        """Run one step of the daily prune when one is due.
+
+        Returns None when retention is off or no prune is due. Otherwise ``done`` (every
+        expired entry was attempted; the next prune is a day away), ``more`` (a per-pass
+        limit or a stop signal cut the step short; the next pass continues) or ``blocked``
+        (``IMAGES/`` could not be listed, so nothing was touched; the next pass tries again).
+        """
+        if not self.prune_due():
+            return None
+        sel = retention.select_expired(
+            self.data_dir, self.clock(), self.settings.retention_days
+        )
+        if not sel.images_listed:
+            if not self._prune_blocked_logged:
+                self._prune_blocked_logged = True
+                log.warning(
+                    "prune: %s/IMAGES is missing, unreadable or a symbolic link; "
+                    "not deleting anything until it can be listed",
+                    self.data_dir,
+                )
+            return PRUNE_BLOCKED
+        self._prune_blocked_logged = False
+        if sel.cutoff is None:
+            log.info("prune: no scans in IMAGES/ to measure age against; nothing deleted")
+            return self._prune_complete()
+
+        stats = PruneStats()
+        warnings: list[str] = []
+        more = False
+        try:
+            more = self._prune_step(sel, stats, warnings)
+        finally:
+            # Also when a unit raised: what was already deleted is still reported.
+            self._log_prune(sel, stats, warnings, more)
+        if more:
+            return PRUNE_MORE
+        return self._prune_complete()
+
+    def _prune_step(self, sel: retention.Selection, stats: PruneStats, warnings: list[str]) -> bool:
+        """Delete up to the per-pass limits; True when expired entries remain untried."""
+        attempted = 0
+        for rel in sel.scans:
+            if rel in self._prune_failed:
+                continue
+            if self.stop_event.is_set() or attempted >= PRUNE_MAX_SCAN_DIRS_PER_PASS:
+                return True
+            attempted += 1
+            self._prune_scan(rel, stats, warnings)
+        attempted = 0
+        for f in sel.files:
+            if f.relpath in self._prune_failed:
+                continue
+            if self.stop_event.is_set() or attempted >= PRUNE_MAX_FILES_PER_PASS:
+                return True
+            attempted += 1
+            self._prune_file(f, stats, warnings)
+        self._prune_orphaned_emwin_rows(sel, stats)
+        for d in sel.empty_dirs:
+            if d.relpath not in self._prune_failed:
+                self._prune_empty_dir(d, stats, warnings)
+        return False
+
+    def _log_prune(
+        self, sel: retention.Selection, stats: PruneStats, warnings: list[str], more: bool
+    ) -> None:
+        for message in warnings[:PRUNE_MAX_WARNINGS]:
+            log.warning("prune: could not delete %s", message)
+        if len(warnings) > PRUNE_MAX_WARNINGS:
+            log.warning(
+                "prune: could not delete %d more entries", len(warnings) - PRUNE_MAX_WARNINGS
+            )
+        if stats.any:
+            self._prune_active = True
+            log.info(
+                "prune: cutoff=%s removed scan_dirs=%d (files=%d) flat_files=%d empty_dirs=%d | "
+                "index products=%d emwin_images=%d derivatives=%d | failed=%d | %s",
+                sel.cutoff_iso,
+                stats.scan_dirs,
+                stats.scan_files,
+                stats.files,
+                stats.empty_dirs,
+                stats.products,
+                stats.emwin_images,
+                stats.derivatives,
+                stats.failed,
+                "more remains" if more else "complete",
+            )
+        elif not more and not self._prune_active:
+            log.info("prune: cutoff=%s nothing expired; nothing deleted", sel.cutoff_iso)
+
+    def _prune_complete(self) -> str:
+        db.set_state(self.conn, "last_prune_at", repr(self.clock()))
+        self._prune_failed.clear()
+        self._prune_active = False
+        return PRUNE_DONE
+
+    def _remove_derivatives(self, rows, stats: PruneStats) -> None:
+        """Unlink the rows' derivative files, then their cache directory if that emptied it."""
+        dirs: set[Path] = set()
+        for row in rows:
+            for rel in (row["thumb_relpath"], row["display_relpath"]):
+                if rel:
+                    path = self.cache_dir / rel
+                    path.unlink(missing_ok=True)
+                    dirs.add(path.parent)
+                    stats.derivatives += 1
+        for d in dirs:
+            try:
+                os.rmdir(d)  # only when empty: IMAGES/ and L2/ scans can share one
+            except OSError:
+                pass
+
+    def _prune_scan(self, rel: str, stats: PruneStats, warnings: list[str]) -> None:
+        """Delete one expired scan directory, then the rows whose source is really gone."""
+        rows = self.conn.execute(
+            "SELECT p.id, p.src_relpath, p.thumb_relpath, p.display_relpath "
+            "FROM products p JOIN scans s ON s.id = p.scan_id WHERE s.dir_relpath = ?",
+            (rel,),
+        ).fetchall()
+        removed, failed = retention.remove_tree(self.data_dir / rel)
+        stats.scan_files += removed
+        if failed:
+            self._prune_failed.add(rel)
+            stats.failed += 1
+            warnings.append(f"{rel} ({len(failed)} entries left)")
+        else:
+            stats.scan_dirs += 1
+        # Only a source that is known to be gone loses its row: a link that could not be
+        # removed, or a file in a directory that cannot be read, still counts as present.
+        gone = [r for r in rows if retention.is_gone(self.data_dir / r["src_relpath"])]
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            for row in gone:
+                self.conn.execute("DELETE FROM products WHERE id = ?", (row["id"],))
+            self.conn.execute(
+                "DELETE FROM scans WHERE dir_relpath = ? AND NOT EXISTS "
+                "(SELECT 1 FROM products p WHERE p.scan_id = scans.id)",
+                (rel,),
+            )
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        stats.products += len(gone)
+        # Row first, then files, as in update_index: an orphan is removed at next startup.
+        self._remove_derivatives(gone, stats)
+
+    def _prune_file(self, f: retention.ExpiredFile, stats: PruneStats, warnings: list[str]) -> None:
+        """Delete one expired flat file and, for an indexed image, its row and derivatives."""
+        if not retention.remove_file(self.data_dir / f.relpath):
+            self._prune_failed.add(f.relpath)
+            stats.failed += 1
+            warnings.append(f.relpath)
+            return
+        stats.files += 1
+        if not f.indexed:
+            return
+        rows = self.conn.execute(
+            "SELECT id, thumb_relpath, display_relpath FROM emwin_images WHERE src_relpath = ?",
+            (f.relpath,),
+        ).fetchall()
+        for row in rows:
+            self.conn.execute("DELETE FROM emwin_images WHERE id = ?", (row["id"],))
+        stats.emwin_images += len(rows)
+        self._remove_derivatives(rows, stats)
+
+    def _prune_orphaned_emwin_rows(self, sel: retention.Selection, stats: PruneStats) -> None:
+        """Drop expired ``emwin_images`` rows whose file an earlier, interrupted prune deleted.
+
+        A crash or database error between unlinking a file and deleting its row leaves a
+        row prune never sees again (the file is gone). The guarded removal clears it in a
+        large folder, but in one with fewer than ``1 / delete_guard_fraction`` images a
+        single missing file is already over the guard fraction and would be kept forever.
+        """
+        rows = self.conn.execute(
+            "SELECT id, dir_relpath, src_relpath, thumb_relpath, display_relpath "
+            "FROM emwin_images WHERE issued_time < ?",
+            (sel.cutoff_iso,),
+        ).fetchall()
+        listable: dict[str, bool] = {}
+        gone = []
+        for row in rows:
+            d = row["dir_relpath"]
+            if d not in listable:
+                path = self.data_dir / d
+                listable[d] = path.is_dir() and not path.is_symlink()
+            if listable[d] and retention.is_gone(self.data_dir / row["src_relpath"]):
+                gone.append(row)
+        for row in gone:
+            self.conn.execute("DELETE FROM emwin_images WHERE id = ?", (row["id"],))
+        stats.emwin_images += len(gone)
+        self._remove_derivatives(gone, stats)
+
+    def _dir_has_rows(self, d: retention.EmptyDir) -> bool:
+        """True while the index still refers to ``d`` (rows the delete guard is holding).
+
+        Matched by equality, never LIKE: directory names contain ``_``, a LIKE wildcard.
+        """
+        if d.kind == "emwin":
+            sql, args = "SELECT 1 FROM emwin_images WHERE dir_relpath = ? LIMIT 1", [d.relpath]
+        elif d.kind in ("satellite", "sector"):
+            prefix = d.root + "/"
+            sql = "SELECT 1 FROM scans WHERE satellite = ? AND substr(dir_relpath, 1, ?) = ?"
+            args = [d.satellite, len(prefix), prefix]
+            if d.kind == "sector":
+                sql += " AND sector = ?"
+                args.append(d.sector)
+            sql += " LIMIT 1"
+        else:
+            return False
+        return self.conn.execute(sql, args).fetchone() is not None
+
+    def _prune_empty_dir(self, d: retention.EmptyDir, stats: PruneStats, warnings: list[str]) -> None:
+        if self._dir_has_rows(d):
+            return
+        try:
+            os.rmdir(self.data_dir / d.relpath)
+        except OSError as exc:
+            # Gained an entry or vanished since the listing: expected, not a failure.
+            if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
+                return
+            self._prune_failed.add(d.relpath)
+            stats.failed += 1
+            warnings.append(d.relpath)
+            return
+        stats.empty_dirs += 1
+
     # ---------------------------------------------------------- passes
 
     def walk_and_index(self) -> PassStats:
@@ -833,6 +1105,8 @@ class Ingestor:
         """One walk, then process everything currently due until idle. For CLI ``--once`` and tests."""
         try:
             self.walk_and_index()
+            while self.prune_if_due() == PRUNE_MORE and not self.stop_event.is_set():
+                pass  # a due prune runs to completion; blocked or failed entries do not loop
             while True:
                 self.pool_restarted = False
                 self.fill()
@@ -851,6 +1125,7 @@ class Ingestor:
         try:
             while not self.stop_event.is_set():
                 self.walk_and_index()
+                self.prune_if_due()
                 deadline = time.monotonic() + self.settings.poll_seconds
                 while not self.stop_event.is_set():
                     self.fill()

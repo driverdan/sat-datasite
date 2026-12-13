@@ -251,3 +251,23 @@ def test_unknown_products_fall_back_to_other():
     assert a[0] != b[0]
     assert a[0].startswith("lrit-") and b[0].startswith("lrit-")
     assert a[1] == b[1] == "Other"
+
+
+# ------------------------------------------------------------------ EMWIN text bulletins
+
+
+def test_parse_emwin_text():
+    from sat_datasite.naming import emwin_text_stamp, parse_emwin_file, parse_emwin_text
+
+    a = "A_FPUS53KIND111114_C_KWIN_20261211111453_428726-3-ZFPINDIN.txt"
+    z = "Z_FPUS53KIND111114_C_KWIN_20261211111453_428726-3-ZFPINDIN.TXT"
+    assert parse_emwin_text(a) == "2026-12-11T11:14:53Z"
+    assert parse_emwin_text(z) == "2026-12-11T11:14:53Z"
+    assert emwin_text_stamp(a) == "20261211111453"
+    assert parse_emwin_file(a) is None  # a bulletin is never an image
+    # An image name, a name without a stamp, and a stamp that is not a real time.
+    image = "Z_QABA00KWBC200915_C_KWIN_20261120211529_002138-3-RADALLAK.GIF"
+    assert parse_emwin_text(image) is None
+    assert parse_emwin_text("notes.txt") is None
+    assert parse_emwin_text("A_X_C_KWIN_2026121111145_1-3-ZFPINDIN.txt") is None
+    assert parse_emwin_text("A_X_C_KWIN_20261311111453_1-3-ZFPINDIN.txt") is None

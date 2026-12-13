@@ -194,6 +194,66 @@ def build_tree(base: Path) -> DataTree:
     return t
 
 
+# Retention tests (change add-retention-prune). build_tree() alone cannot produce an expired
+# scan: all its scans fall within one hour on 2026-12-11 and the reference time is capped at
+# the newest one (10:30:20). add_old_data() adds entries from 2026-11-01; with RETAIN_NOW as
+# the clock and a 30-day period the cutoff is 2026-11-11T10:30:20Z, so those expire while
+# build_tree()'s own EMWIN files (2026-11-20) and scans (2026-12-11) stay.
+RETAIN_NOW = 1_796_990_400  # 2026-12-11T12:00:00Z
+OLD_FD = "IMAGES/GOES-19/Full Disk/2026-11-01_10-00-20"
+OLD_FD_EMPTY = "IMAGES/GOES-19/Full Disk/2026-11-02_10-00-20"
+OLD_MESO2 = "IMAGES/GOES-19/Mesoscale 2/2026-11-01_10-05-25"
+OLD_L2 = "L2/GOES-19/Full Disk/2026-11-01_10-00-20"
+METEOSAT = "EMWIN/Meteosat"
+MET_OLD_A = "Z_EIDA00KWBC011200_C_KWIN_20261101120000_000100-4-METFDIUS.JPG"
+MET_OLD_B = "Z_EIDA00KWBC011800_C_KWIN_20261101180000_000200-4-METFDIUS.JPG"
+MET_NEW = "Z_EIDA00KWBC110900_C_KWIN_20261211090000_000300-4-METFDIUS.JPG"
+TEXT_OLD = "A_FPUS53KIND011114_C_KWIN_20261101111453_128726-3-ZFPINDIN.txt"
+TEXT_NEW = "A_FPUS53KIND111114_C_KWIN_20261211111453_428726-3-ZFPINDIN.TXT"
+LRIT_OLD = "20261101120000-pac24_latestBW.lrit.gif"
+
+
+def add_old_data(t: DataTree) -> DataTree:
+    """Add entries dated 2026-11-01 to a build_tree() tree, for retention tests.
+
+    Sets every directory's mtime to RETAIN_NOW. Adds 5 product files (4 in IMAGES/: band 13, False Color, a band 14 link that escapes
+    the data root, Mesoscale 2 band 2; 1 in L2/: TPW), 3 EMWIN images in a new Meteosat
+    folder (2 old, 1 new), 1 old LRIT chart and 1 old text bulletin. build_tree()'s own
+    counts are unchanged.
+    """
+    s = t.root / OLD_FD
+    write_png(s / "G19_13_20261101T100020Z.png")
+    write_png(s / "abi_ABI_False_Color.png", mode="RGBA")
+    write_png(s / "G19_13_20261101T100020Z_1.png", size=(8, 8))
+    (s / "product.cbor").write_bytes(b"\xa1cfoo")
+    (s / "G19_14_20261101T100020Z.png").symlink_to(write_png(t.outside / "old_secret.png"))
+    (t.root / OLD_FD_EMPTY).mkdir()
+    write_png(t.root / OLD_MESO2 / "G19_2_20261101T100525Z.png")
+    write_png(t.root / OLD_L2 / "G19_TPW_20261101T100020Z.png")
+    (t.root / OLD_L2 / "product.cbor").write_bytes(b"\xa1cfoo")
+    met = t.root / METEOSAT
+    for name in (MET_OLD_A, MET_OLD_B, MET_NEW):
+        write_image(met / name, "JPEG", "RGB", (40, 80, 160))
+    (t.emwin / "Text" / TEXT_OLD).write_text("ZFP")
+    write_image(t.images / LRIT_OLD, "GIF", "P", 0)
+    # Directory mtimes would otherwise be the wall clock at test time. Pin them all to the
+    # test clock; a test that needs a stale directory sets that one explicitly.
+    for dirpath, _dirs, _files in os.walk(t.root):
+        os.utime(dirpath, (RETAIN_NOW, RETAIN_NOW))
+    return t
+
+
+def snapshot(root: Path) -> dict[str, tuple]:
+    """Every entry under ``root`` with its type, size and mtime, without following links."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            path = os.path.join(dirpath, name)
+            st = os.lstat(path)
+            out[os.path.relpath(path, root)] = (st.st_mode, st.st_size, st.st_mtime_ns)
+    return out
+
+
 @pytest.fixture
 def tree(tmp_path) -> DataTree:
     return build_tree(tmp_path)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from functools import lru_cache
 from pathlib import Path
@@ -9,6 +10,10 @@ from typing import Literal
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+# About a century: anything larger is a mistake, and far larger values overflow date maths.
+MAX_RETENTION_DAYS = 36500
 
 
 class ConfigError(Exception):
@@ -39,12 +44,22 @@ class Settings(BaseSettings):
     stale_minutes_mesoscale: float = 45
     stale_minutes_goes18_full_disk: float = 240
     stale_minutes_emwin: float = 45
+    # Days of SatDump output to keep. Unset: nothing is ever deleted from the data directory.
+    retention_days: float | None = None
 
     @field_validator("ingest_workers", "thumb_size", "display_size", "health_stale_passes")
     @classmethod
     def _positive_int(cls, v: int) -> int:
         if v < 1:
             raise ValueError("must be >= 1")
+        return v
+
+    @field_validator("retention_days", mode="before")
+    @classmethod
+    def _empty_is_unset(cls, v):
+        """``SATDS_RETENTION_DAYS=`` in an env file means off, like leaving it out."""
+        if isinstance(v, str) and not v.strip():
+            return None
         return v
 
     @field_validator("delete_guard_fraction")
@@ -96,6 +111,19 @@ def validate_settings(settings: Settings, role: Literal["web", "ingest"]) -> Non
         raise ConfigError(
             f"SATDS_DATA_DIR: {data} has no IMAGES/ directory; is the SatDump output mounted?"
         )
+    days = settings.retention_days
+    if days is not None:
+        # Checked here, not in a pydantic validator, so the message names the setting.
+        if not math.isfinite(days) or not 1 <= days <= MAX_RETENTION_DAYS:
+            raise ConfigError(
+                f"SATDS_RETENTION_DAYS: retention period {days} must be a number of days "
+                f"between 1 and {MAX_RETENTION_DAYS}"
+            )
+        if role == "ingest" and not os.access(data, os.W_OK):
+            raise ConfigError(
+                f"SATDS_RETENTION_DAYS: retention is enabled but the data directory {data} is "
+                "not writable; mount it read-write or unset SATDS_RETENTION_DAYS"
+            )
     if not _writable_dir(settings.cache_dir):
         raise ConfigError(f"SATDS_CACHE_DIR: cache directory {settings.cache_dir} is not writable")
     if not _writable_dir(settings.db_path.parent):

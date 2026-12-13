@@ -94,7 +94,7 @@ Every ingest pass SHALL detect new and changed product files in all known scan d
 - **THEN** new derivatives are generated from it and the old derivatives are removed
 
 ### Requirement: Web derivatives
-For each ingested product the system SHALL generate a thumbnail and a display-size image in the configured cache directory. Each derivative SHALL have its longest edge no larger than the configured size for that variant, and no larger than the original. The system SHALL never write to, move or delete files in the data directory.
+For each ingested product the system SHALL generate a thumbnail and a display-size image in the configured cache directory. Each derivative SHALL have its longest edge no larger than the configured size for that variant, and no larger than the original. The system SHALL never create, modify or move files in the data directory, and SHALL delete from it only as the retention capability specifies, when a retention period is configured.
 
 #### Scenario: Large source downscaled
 - **WHEN** a 5424×5424 full-disk PNG is ingested
@@ -105,8 +105,12 @@ For each ingested product the system SHALL generate a thumbnail and a display-si
 - **THEN** the display image is no larger than 500×500
 
 #### Scenario: Read-only source
-- **WHEN** the data directory is mounted read-only
+- **WHEN** the data directory is mounted read-only and no retention period is configured
 - **THEN** ingest runs without errors
+
+#### Scenario: Writable source with retention off
+- **WHEN** the data directory is writable, no retention period is configured, and ingest processes the whole archive
+- **THEN** no file or directory in the data directory is created, changed or deleted
 
 ### Requirement: Interrupted processing is recoverable
 An interruption of ingest at any point, such as a stop, crash or out-of-memory kill, SHALL NOT leave a product visible with a missing or partially written derivative. Products that were in progress SHALL be processed again on the next run.

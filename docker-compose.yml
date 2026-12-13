@@ -11,12 +11,13 @@ x-app: &app
       required: false
   restart: unless-stopped
   volumes:
-    # SatDump output, read-only. The host path must already exist: Compose fails
-    # instead of silently mounting an empty directory.
+    # SatDump output. Read-write so that ingest can delete expired output when
+    # SATDS_RETENTION_DAYS is set; nothing is ever created or changed there, and web
+    # never writes to it. The host path must already exist: Compose fails instead of
+    # silently mounting an empty directory.
     - type: bind
       source: ${SATDUMP_OUTPUT:?set SATDUMP_OUTPUT in .env to the SatDump output directory}
       target: /data
-      read_only: true
       bind:
         create_host_path: false
     - type: volume
