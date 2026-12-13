@@ -6,7 +6,7 @@ Indexes and serves the finished weather images SatDump saves from EMWIN and as L
 ## Requirements
 
 ### Requirement: EMWIN image discovery
-The system SHALL discover image files in each subdirectory of `EMWIN/` in the data directory whose names match SatDump's EMWIN form `Z_<TTAAii><CCCC><DDHHMM>_C_KWIN_<YYYYMMDDhhmmss>_<seq>-<priority>-<PRODUCTID>.<GIF|JPG|PNG>`. It SHALL ignore every other file, including the text bulletins in `EMWIN/Text/`. A missing `EMWIN/` directory SHALL NOT be an error.
+The system SHALL discover image files in each subdirectory of `EMWIN/` in the data directory whose names match SatDump's EMWIN form `Z_<TTAAii><CCCC><DDHHMM>_C_KWIN_<YYYYMMDDhhmmss>_<seq>-<priority>-<PRODUCTID>.<GIF|JPG|PNG>`. It SHALL NOT index any other file as an image, including the text bulletins in `EMWIN/Text/`, which the text bulletin capability handles on its own. A missing `EMWIN/` directory SHALL NOT be an error.
 
 #### Scenario: Radar image discovered
 - **WHEN** `EMWIN/NWS/Z_QABA00KWBC200915_C_KWIN_20261120211529_002141-3-RADALLAK.GIF` is fully written
@@ -14,7 +14,7 @@ The system SHALL discover image files in each subdirectory of `EMWIN/` in the da
 
 #### Scenario: Text bulletins and stray files ignored
 - **WHEN** `EMWIN/Text/` holds `.txt` and `.TXT` bulletins and `EMWIN/NWS/` holds a file that does not match the form
-- **THEN** none of them is indexed and ingest continues without error
+- **THEN** none of them is indexed as an image, none appears in the EMWIN image catalog, and ingest continues without error
 
 #### Scenario: No EMWIN directory
 - **WHEN** the data directory contains `IMAGES/` but no `EMWIN/`
