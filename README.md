@@ -2,6 +2,8 @@
 
 A web viewer for GOES imagery decoded by [SatDump](https://github.com/SatDump/SatDump) from a live GOES HRIT receiver.
 
+![The overview page: receiver status and feed freshness above the latest image from each GOES-19 and GOES-18 sector](docs/screenshot.jpg)
+
 It has two processes, built from one Docker image:
 
 - **ingest** watches the SatDump output directory. It indexes image products (`IMAGES/`) and, when present, Level 2 derived products (`L2/`: cloud top height and temperature, stability, precipitable water, sea and land surface temperature) in SQLite, and writes web-sized WebP derivatives to a cache volume. It never changes the SatDump output, except to delete what is older than the [retention period](#retention) when you set one. Derived products are 8-bit grayscale data, so their derivatives are colorized with SatDump's color tables (vendored in `src/sat_datasite/web/static/lut/`, GPL-3.0; see the `NOTICE` there).
