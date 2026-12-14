@@ -285,8 +285,12 @@ The page `/emwin/text/{key}/` SHALL list the product's visible bulletins, newest
 - **THEN** the page returns 200 and lists them, each marked as expired
 
 #### Scenario: Mixed history
-- **WHEN** a product has one bulletin past its end time, one before its end time and one with no end time
+- **WHEN** a product has one bulletin past its end time, one before its end time and one with no end time that is six hours old
 - **THEN** only the first is marked as expired
+
+#### Scenario: Aged bulletin in the history
+- **WHEN** a product has a bulletin with no end time that is three days old
+- **THEN** its history lists that bulletin, marked as expired
 
 ### Requirement: Bulletin page
 The page `/emwin/text/{key}/{id}/` SHALL show the bulletin's text in a fixed-width font with its line breaks and column alignment kept, the product name, subject and time in UTC, a link to the unchanged original, and links to the product's next older and newer visible bulletins. Where there is none, it SHALL say so. Text SHALL be shown as text: markup in a bulletin SHALL NOT be interpreted.
@@ -465,7 +469,7 @@ The system SHALL record a bulletin's end time: the day, hour and minute (`DDHHMM
 
 #### Scenario: End time far from the bulletin's time
 - **WHEN** a bulletin issued at `2026-12-01T10:00:00Z` has only a zone line ending `-201200-`
-- **THEN** it has no end time, and it is never expired
+- **THEN** it has no end time, and it expires only by the maximum age
 
 #### Scenario: End time within ten days
 - **WHEN** a bulletin issued at `2026-12-01T10:00:00Z` has a zone line ending `-081200-`
@@ -476,7 +480,7 @@ The system SHALL record a bulletin's end time: the day, hour and minute (`DDHHMM
 - **THEN** its end time is `2026-12-12T12:00:00Z`
 
 ### Requirement: Expired bulletins
-A bulletin SHALL be expired when it has an end time and that time is not later than the current time. A bulletin with no end time SHALL never be expired. The rule SHALL be the same for every bulletin type. Expiry SHALL NOT change whether a bulletin is visible: an expired bulletin keeps its page, its original and its place in its product's history. Expiry SHALL take effect as time passes, without a restart and without a new bulletin arriving.
+A bulletin SHALL be expired when it has an end time and that time is not later than the current time. A bulletin with no end time SHALL be expired once it reaches the configured maximum age. The rule SHALL be the same for every bulletin type. Expiry SHALL NOT change whether a bulletin is visible: an expired bulletin keeps its page, its original and its place in its product's history. Expiry SHALL take effect as time passes, without a restart and without a new bulletin arriving.
 
 #### Scenario: Past its end time
 - **WHEN** the time is `2026-12-13T00:00:00Z` and a bulletin's end time is `2026-12-10T12:00:00Z`
@@ -488,6 +492,10 @@ A bulletin SHALL be expired when it has an end time and that time is not later t
 
 #### Scenario: No end time
 - **WHEN** a forecast discussion with no end time is 40 days old
+- **THEN** it is expired
+
+#### Scenario: No end time, issued today
+- **WHEN** a forecast discussion with no end time is 6 hours old
 - **THEN** it is not expired
 
 #### Scenario: Report type treated like a warning
@@ -504,6 +512,10 @@ A bulletin SHALL be expired when it has an end time and that time is not later t
 
 #### Scenario: Expires while the site is running
 - **WHEN** a product's newest bulletin passes its end time while ingest and web keep running and nothing new arrives
+- **THEN** the next load of `/emwin/text/` no longer lists the product
+
+#### Scenario: Reaches the age limit while the site is running
+- **WHEN** a product's newest bulletin has no end time and reaches the maximum age while ingest and web keep running and nothing new arrives
 - **THEN** the next load of `/emwin/text/` no longer lists the product
 
 ### Requirement: Bulletins read by an earlier version are read again
@@ -542,6 +554,10 @@ A product whose newest visible bulletin is expired SHALL NOT be listed on `/emwi
 
 #### Scenario: Newest bulletin has no end time
 - **WHEN** the newest visible `AFDINDIN` bulletin has no end time and is three days old
+- **THEN** `/emwin/text/` does not list it
+
+#### Scenario: Newest bulletin has no end time and is recent
+- **WHEN** the newest visible `AFDINDIN` bulletin has no end time and is six hours old
 - **THEN** `/emwin/text/` lists it
 
 #### Scenario: Older bulletin still within its end time
@@ -557,7 +573,7 @@ A product whose newest visible bulletin is expired SHALL NOT be listed on `/emwi
 - **THEN** `/emwin/text/` returns 200 and states that no bulletin is current, not that nothing has been ingested
 
 ### Requirement: End time on the bulletin page
-The page `/emwin/text/{key}/{id}/` SHALL show the bulletin's end time in UTC when it has one. When the bulletin is expired, the page SHALL say so near the top, and SHALL still show the full text.
+The page `/emwin/text/{key}/{id}/` SHALL show the bulletin's end time in UTC when it has one. When the bulletin is expired, the page SHALL say so near the top, and SHALL still show the full text. For a bulletin expired by its age, the notice SHALL say that the bulletin states no end time and name the maximum age, and the page SHALL show no end time.
 
 #### Scenario: Expired bulletin
 - **WHEN** a visitor opens a bulletin whose end time was `2026-12-10T12:00:00Z` three days later
@@ -568,8 +584,12 @@ The page `/emwin/text/{key}/{id}/` SHALL show the bulletin's end time in UTC whe
 - **THEN** the page shows the end time and no expired notice
 
 #### Scenario: Bulletin with no end time
-- **WHEN** a visitor opens a forecast discussion with no end time
+- **WHEN** a visitor opens a forecast discussion with no end time that is six hours old
 - **THEN** the page shows no end time and no expired notice
+
+#### Scenario: Bulletin with no end time, past the age limit
+- **WHEN** a visitor opens a Local Storm Report with no end time that is three days old
+- **THEN** the page shows the full text, no end time, and a notice that the bulletin states no end time and is more than 36 hours old
 
 ### Requirement: End time in the text API
 Every bulletin object of the text JSON API SHALL carry `expires_time`: the end time in ISO 8601 UTC, or null when the bulletin has none. `/api/emwin/text/products` SHALL leave out the products the catalog page leaves out. `/api/emwin/text/products/{key}` SHALL return a product's bulletins whether or not they are expired.
@@ -585,3 +605,58 @@ Every bulletin object of the text JSON API SHALL carry `expires_time`: the end t
 #### Scenario: End time field
 - **WHEN** a client requests the bulletins of a product that has one with end time `2026-12-12T04:00:00Z` and one with none
 - **THEN** the first has `"expires_time": "2026-12-12T04:00:00Z"` and the second has `"expires_time": null`
+
+### Requirement: Maximum age for bulletins with no end time
+A bulletin with no end time SHALL be expired when its time, the KWIN timestamp, plus the configured maximum age, 36 hours by default, is not later than the current time. The limit SHALL be the same for every bulletin type, and SHALL apply to a bulletin whose stated end time is unusable. It SHALL NOT apply to a bulletin that has an end time. When the limit is turned off, a bulletin with no end time SHALL never be expired. A bulletin expired this way SHALL be treated as any expired bulletin.
+
+#### Scenario: Older than the limit
+- **WHEN** the time is `2026-12-14T02:00:00Z` and a Local Storm Report with no end time was issued at `2026-12-11T14:08:00Z`
+- **THEN** the bulletin is expired
+
+#### Scenario: Younger than the limit
+- **WHEN** the time is `2026-12-13T02:07:00Z` and a bulletin with no end time was issued at `2026-12-11T14:08:00Z`
+- **THEN** the bulletin is not expired
+
+#### Scenario: Exactly at the limit
+- **WHEN** the time is `2026-12-13T02:08:00Z` and a bulletin with no end time was issued at `2026-12-11T14:08:00Z`
+- **THEN** the bulletin is expired
+
+#### Scenario: End time later than the limit
+- **WHEN** a bulletin issued 40 hours ago has an end time 6 hours from now
+- **THEN** the bulletin is not expired
+
+#### Scenario: End time sooner than the limit
+- **WHEN** a bulletin issued 3 hours ago has an end time 1 hour in the past
+- **THEN** the bulletin is expired
+
+#### Scenario: Unusable end time
+- **WHEN** a bulletin issued 40 hours ago has only a zone line ending `-322500-`
+- **THEN** the bulletin is expired
+
+#### Scenario: National product
+- **WHEN** the newest visible `TIBSPNUS` bulletin has no end time and was issued 60 hours ago
+- **THEN** `/emwin/text/` and `/api/emwin/text/products` do not list `TIBSPNUS`, and `/emwin/text/tibspnus/` returns 200
+
+#### Scenario: Once-a-day product between issues
+- **WHEN** a product with no end time is issued once a day and its newest bulletin is 25 hours old
+- **THEN** `/emwin/text/` lists the product
+
+#### Scenario: Shorter limit configured
+- **WHEN** the maximum age is set to 24 hours and a product's newest bulletin has no end time and is 25 hours old
+- **THEN** `/emwin/text/` does not list the product
+
+#### Scenario: Limit turned off
+- **WHEN** the maximum age is set to `0` and a product's newest bulletin has no end time and is 40 days old
+- **THEN** `/emwin/text/` lists the product, and that bulletin's page shows no expired notice
+
+#### Scenario: Older bulletin still within its end time
+- **WHEN** a product's newest visible bulletin has no end time and is 40 hours old, and an older one of the same product has an end time in the future
+- **THEN** `/emwin/text/` does not list the product
+
+#### Scenario: End time not exposed for an aged bulletin
+- **WHEN** a client requests the bulletins of a product whose only bulletin has no end time and is 60 hours old
+- **THEN** that bulletin is returned with `"expires_time": null`
+
+#### Scenario: Setting change needs no ingest
+- **WHEN** the maximum age is changed and web restarts, while ingest keeps running
+- **THEN** the catalog follows the new limit on its next load
