@@ -10,6 +10,7 @@ from collections.abc import Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from datetime import date as date_cls
+from datetime import time as time_cls
 from pathlib import Path
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -23,9 +24,10 @@ from fastapi.responses import (
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from .. import db
+from .. import db, dcs
 from ..config import Settings, get_settings
 from ..naming import (
+    DCS_COUNTER,
     EMWIN_SUBJECTS,
     EMWIN_TEXT_MAX_BYTES,
     EMWIN_TEXT_SUBJECTS,
@@ -42,7 +44,7 @@ from ..naming import (
     ts_slug,
 )
 from ..status import FreshnessCache, StatusClient
-from . import urls
+from . import charts, urls
 
 log = logging.getLogger("sat_datasite.web")
 
@@ -122,6 +124,7 @@ def create_app(
         emwin_text_product_url=urls.emwin_text_product_url,
         emwin_text_page_url=urls.emwin_text_page_url,
         emwin_text_original_url=urls.emwin_text_original_url,
+        dcs_url=urls.dcs_url,
         static_url=urls.static_url,
         humanize_age=humanize_age,
         utc_label=utc_label,
@@ -587,7 +590,77 @@ def create_app(
             },
         )
 
+    # ------------------------------------------------------------ DCS gauges
+
+    def dcs_stations(conn) -> tuple[list[dict], list[date_cls], datetime]:
+        """The stations of the 30-day window ending now, for the page and the API alike."""
+        now = datetime.fromtimestamp(clock(), UTC)
+        days = dcs.window_days(now)
+        if conn is None:
+            return [], days, now
+        start = format_iso(datetime.combine(days[0], time_cls.min, tzinfo=UTC))
+        # Up to the time of the request: a message from the future is not used.
+        rows = db.dcs_window(conn, start, format_iso(now))
+        baselines = {
+            address: db.dcs_baseline(conn, address, code, start)
+            for address, code in dcs.station_codes(rows).items()
+        }
+        return dcs.summarize(rows, baselines, now), days, now
+
+    def dcs_station_json(s: dict) -> dict:
+        counter = s["kind"] == DCS_COUNTER
+        current = s["current"]
+        out = {k: s[k] for k in ("address", "name", "lat", "lon", "code", "measure", "unit")}
+        out["kind"] = s["kind"]
+        out["current"] = None
+        if current is not None:
+            out["current"] = {"value": current.value, "time": format_iso(current.time)}
+            if counter:
+                out["current"]["hours"] = current.hours
+                out["current"]["from_time"] = (
+                    format_iso(current.from_time) if current.from_time else None
+                )
+        out["days"] = []
+        for v in s["days"]:
+            day = {
+                "date": v.day.isoformat(),
+                "value": v.value,
+                "time": format_iso(v.time),
+                "days": v.days,
+            }
+            if counter:
+                day["from_time"] = format_iso(v.from_time)
+            out["days"].append(day)
+        return out
+
+    def dcs_station_page(s: dict, days: list[date_cls], now: datetime) -> dict:
+        """A station as the page shows it: the API's fields, display text and its chart."""
+        out = dcs_station_json(s)
+        current = s["current"]
+        if current is None:
+            return out
+        unit = f" {s['unit']}" if s["unit"] else ""
+        counter = s["kind"] == DCS_COUNTER
+        out["age"] = humanize_age((now - current.time).total_seconds())
+        out["value_text"] = None if current.value is None else f"{current.value:.2f}{unit}"
+        out["span_text"] = f"over {current.hours:g} h" if counter and current.hours else None
+        draw = charts.counter_chart if counter else charts.level_chart
+        out["chart"] = draw(days, s["days"], s["unit"])
+        return out
+
     # ------------------------------------------------------------ JSON API
+
+    @app.get("/api/dcs/stations")
+    def api_dcs_stations(conn=Conn):
+        stations, days, _now = dcs_stations(conn)
+        return {
+            "window": {
+                "start": days[0].isoformat(),
+                "end": days[-1].isoformat(),
+                "days": len(days),
+            },
+            "stations": [dcs_station_json(s) for s in stations],
+        }
 
     # EMWIN API routes come before /api/{sat}/{sector}/... so "emwin" is never a satellite.
     @app.get("/api/emwin/products")
@@ -803,6 +876,22 @@ def create_app(
         return templates.TemplateResponse(request, "_status.html", await status_context(conn))
 
     # EMWIN pages come before /{sat}/{sector}/... so /emwin/{key}/ is never a sector.
+    # Fixed-path pages come before /{sat}/{sector}/..., whatever their number of segments.
+    @app.get("/dcs/", response_class=HTMLResponse)
+    async def dcs_page(request: Request, conn=Conn):
+        stations, days, now = dcs_stations(conn)
+        return templates.TemplateResponse(
+            request,
+            "dcs.html",
+            {
+                "stations": [dcs_station_page(s, days, now) for s in stations],
+                "window_start": days[0].isoformat(),
+                "window_end": days[-1].isoformat(),
+                "window_days": len(days),
+                **(await status_context(conn)),
+            },
+        )
+
     @app.get("/emwin/", response_class=HTMLResponse)
     async def emwin_catalog_page(request: Request, conn=Conn):
         return templates.TemplateResponse(

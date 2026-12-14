@@ -6,7 +6,7 @@ A web viewer for GOES imagery decoded by [SatDump](https://github.com/SatDump/Sa
 
 It has two processes, built from one Docker image:
 
-- **ingest** watches the SatDump output directory. It indexes image products (`IMAGES/`) and, when present, Level 2 derived products (`L2/`: cloud top height and temperature, stability, precipitable water, sea and land surface temperature) in SQLite, and writes web-sized WebP derivatives to a cache volume. It never changes the SatDump output, except to delete what is older than the [retention period](#retention) when you set one. Derived products are 8-bit grayscale data, so their derivatives are colorized with SatDump's color tables (vendored in `src/sat_datasite/web/static/lut/`, GPL-3.0; see the `NOTICE` there).
+- **ingest** watches the SatDump output directory. It indexes image products (`IMAGES/`) and, when present, Level 2 derived products (`L2/`: cloud top height and temperature, stability, precipitable water, sea and land surface temperature) in SQLite, and writes web-sized WebP derivatives to a cache volume. It also indexes EMWIN images and text bulletins (`EMWIN/`) and DCS gauge messages (`DCS/`). It never changes the SatDump output, except to delete what is older than the [retention period](#retention) when you set one. Derived products are 8-bit grayscale data, so their derivatives are colorized with SatDump's color tables (vendored in `src/sat_datasite/web/static/lut/`, GPL-3.0; see the `NOTICE` there).
 - **web** serves the pages, the image files and a JSON API. It also shows live receiver status from SatDump's built-in HTTP server.
 
 ## Configuration
@@ -72,6 +72,7 @@ EMWIN text bulletins are under `/emwin/text/`. Their `{key}` is the 8-character 
 | `GET /emwin/text/{key}/` | One text product's bulletins, newest first, expired ones included and marked. Query: `date=YYYY-MM-DD`, `page=N`. |
 | `GET /emwin/text/{key}/{id}/` | One bulletin as fixed-width text, with older and newer links. |
 | `GET /emwin/text/{key}/{id}/original.txt` | The bulletin's source file, byte-identical, as `text/plain`. Cached for one day. |
+| `GET /dcs/` | DCS gauges: the current value of every station heard in the last 30 days (a water level, or a rain gauge's increase over 24 hours), then one chart per station with one value per UTC day. See [DCS gauges](#dcs-gauges). |
 | `GET /api/latest` | JSON: latest default-product image per satellite/sector. |
 | `GET /api/{sat}/{sector}/products` | JSON: the sector's products, each with its newest image. |
 | `GET /api/{sat}/{sector}/products/{key}` | JSON: one product's images, paginated. Same query parameters as the history page. |
@@ -82,6 +83,7 @@ EMWIN text bulletins are under `/emwin/text/`. Their `{key}` is the 8-character 
 | `GET /api/emwin/products/{key}/loop` | JSON: loop frames of one EMWIN product, in the same shape. Query: `frames=1..48`, `end={id}`. |
 | `GET /api/emwin/text/products` | JSON: text products with subject, display name, type, office, `local` (true for a product of the local office) and newest bulletin. Products whose newest bulletin is expired are left out, as on the catalog page. Each bulletin has `expires_time`, the end time it states, or `null` when it states none; the maximum age is not reflected in it. |
 | `GET /api/emwin/text/products/{key}` | JSON: one text product's bulletins, paginated, expired ones included. Same query parameters as its history page. |
+| `GET /api/dcs/stations` | JSON: the same stations as `/dcs/`, with the window's first and last date. Each station has its address, name, coordinates, code, measure, unit, kind (`level` or `counter`), current value and daily values. A counter's values also carry `from_time`, the earlier of the two readings they lie between. |
 | `GET /api/status` | JSON: receiver lock state, SNR, BER, and last-received time and stale flag per satellite/sector. |
 | `GET /partials/overview`, `GET /partials/status` | HTML fragments used for auto-refresh. |
 | `GET /healthz` | `200` when the index database can be read, otherwise `503`. |
@@ -122,7 +124,7 @@ You need Docker with Compose v2.24 or newer, and SatDump running on the same hos
 ### What runs
 
 - `web` serves the UI and API. It reaches SatDump's status endpoint via `host.docker.internal` (the `host-gateway` mapping), which requires the host firewall to allow container traffic to port 8080.
-- `ingest` walks `/data/IMAGES` and `/data/L2` every `SATDS_POLL_SECONDS`, and writes derivatives and the index to the `satds-cache` volume. It is limited to 4 CPUs, 2 GB of memory and a low block-I/O weight, so the backfill doesn't starve the live SatDump decoder. A stop signal lets in-flight images finish (up to 20 s); anything left over is requeued.
+- `ingest` walks `/data/IMAGES`, `/data/L2`, `/data/EMWIN` and `/data/DCS` every `SATDS_POLL_SECONDS`, and writes derivatives and the index to the `satds-cache` volume. It is limited to 4 CPUs, 2 GB of memory and a low block-I/O weight, so the backfill doesn't starve the live SatDump decoder. A stop signal lets in-flight images finish (up to 20 s); anything left over is requeued.
 - Health checks: `web` uses `GET /healthz`. `ingest` uses `sat-datasite ingest-health`, which fails if no pass has completed in `SATDS_HEALTH_STALE_PASSES × SATDS_POLL_SECONDS`.
 
 ### Delete guard
@@ -203,6 +205,34 @@ A bulletin with no end time expires once it is 36 hours old, counted from its ow
 - A value under about 15 hours hides products that are issued twice a day, between issues.
 
 A cancelled warning is not marked as such: the cancellation is a newer bulletin of the same product, which replaces it in the catalog. A routine forecast can be missing from the catalog for a while if its replacement arrives after its end time.
+
+### DCS gauges
+
+GOES relays the reports of data collection platforms: river, lake and rain gauges that transmit about once an hour. With `--parse_dcs` and `--tracked_addresses <address>,<address>,…`, SatDump saves each message of the platforms you list to `DCS/`, and the site shows them at `/dcs/`. There is nothing to configure. Use a tracked list: the page shows every station SatDump writes files for.
+
+**Current values, at the top.** One row per station heard in the last 30 days:
+
+- A water level is the gauge's latest reading, with its time and age.
+- A counter, such as a rain gauge's accumulator, is the increase over the 24 hours before its latest reading. The counter's own value is never shown.
+  - When no reading exists from 24 hours earlier, the increase since the nearest earlier reading is shown with the real span, such as "over 27 h", up to 36 hours.
+  - It is "not available" when there is no reading within 36 hours, or when the counter went down in that time (a reset).
+
+**Charts, below.** One per station, covering 30 UTC days with one value a day. Hover over a point or bar for its value and reading times.
+
+- For a water level, the value is the day's last reading. The line breaks at a day with no reading. A crest earlier in the day does not show.
+- For a counter, the value is the day's last reading minus the last reading of the day before.
+  - A day's last reading is often hours before midnight, so a bar can cover more or less than 24 hours. Its text gives the two reading times it lies between. From the first bar on, the bars add up to the counter's rise, unless the counter was reset: the day of a reset has no bar.
+  - After a day with no reading at all, one lighter bar spans the days it covers.
+
+What to expect from the data:
+
+- **Gaps are normal.** Messages are lost whenever the receiver loses lock. Each message repeats the last two hours of readings, so one missed message leaves no gap.
+- **Readings come from the message text.** SatDump's own decoded values are not used: they mislabel the fields of some stations.
+- **Only the first group of a message is read,** which is the gauge's main sensor. Battery voltage and other values are not shown.
+- **Units are assumed:** feet for water levels (`HG`, `HK`) and inches for precipitation (`PC`). The messages don't state them. Any other code is shown as a level with no unit.
+- **A message that failed a check gives no readings:** a CRC failure, parity errors, a missing end of transmission, or text in another form. A station with only such messages is listed with a note.
+
+[Retention](#retention) leaves `DCS/` alone: the folder grows by about 120 MB a year. If you delete message files yourself, the [delete guard](#delete-guard) applies to `DCS/` as a unit of its own.
 
 ### Retention
 

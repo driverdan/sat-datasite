@@ -839,3 +839,36 @@ def parse_emwin_text_id(bulletin_id: str) -> tuple[str, str] | None:
     """``(issued_iso, seq)`` from a bulletin's URL ID; the sequence number is required."""
     ident = parse_emwin_image_id(bulletin_id)
     return ident if ident and ident[1] else None
+
+
+# ---------------------------------------------------------------- DCS gauge messages
+# SatDump writes one JSON file per DCS message of a tracked platform, flat in ``DCS/``, as
+# ``pH-<YYDDDhhmmss>-A.dcs.json`` (change add-dcs-gauges). Only the suffix is matched: the
+# time in the name is never used (the message header has the real one), so a stricter
+# pattern could only drop files if SatDump changed the prefix.
+
+DCS_ROOT = "DCS"
+DCS_SUFFIX = ".dcs.json"
+DCS_MAX_BYTES = 1024 * 1024
+
+DCS_LEVEL = "level"
+DCS_COUNTER = "counter"
+# SHEF physical-element code of a message's first group -> (fallback name, unit, kind).
+# The code decides the unit and the kind; the name shown comes from the platform details
+# first (``dcs.parse_message``) and from here only when those name no sensor. The units are
+# an assumption: the platform details say "(FT, M)" and "(IN, MM)" without choosing.
+DCS_CODES: dict[str, tuple[str, str, str]] = {
+    "HG": ("River stage", "ft", DCS_LEVEL),
+    "HK": ("Lake level", "ft", DCS_LEVEL),
+    "PC": ("Precipitation", "in", DCS_COUNTER),
+}
+
+
+def is_dcs_file(filename: str) -> bool:
+    """True for a DCS message file name. The name is matched before any stat."""
+    return filename.endswith(DCS_SUFFIX) and len(filename) > len(DCS_SUFFIX)
+
+
+def dcs_measure(code: str) -> tuple[str, str, str]:
+    """``(fallback name, unit, kind)`` of a code; an unknown one is a level with no unit."""
+    return DCS_CODES.get(code, (code, "", DCS_LEVEL))

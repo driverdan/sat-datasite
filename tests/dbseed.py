@@ -2,9 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
+from datetime import timedelta
 
-from sat_datasite.naming import ROOT_PARSERS, emwin_product, slugify, ts_slug
+from sat_datasite.naming import (
+    ROOT_PARSERS,
+    emwin_product,
+    format_iso,
+    parse_iso,
+    slugify,
+    ts_slug,
+)
 
 
 def add_scan(
@@ -123,6 +132,54 @@ def add_text(
             headline,
             status,
             expires_time,
+        ),
+    )
+    return cur.lastrowid
+
+
+def add_dcs(
+    conn: sqlite3.Connection,
+    address: str,
+    sent: str,
+    readings: list[float] | None = None,
+    *,
+    code: str = "HG",
+    age: int = 9,
+    interval: int = 15,
+    kind: str | None = None,
+    status: str = "ready",
+    name: str | None = "TENNESSEE RIVER AT CHATTANOOGA",
+    measure: str | None = "Height, river stage",
+    read_version: int = 1,
+) -> int:
+    """Seed one ``dcs_messages`` row sent at ``sent`` (ISO UTC). The source file is not created.
+
+    With ``readings`` (newest first) the row is a data message whose first reading is
+    ``age`` minutes before ``sent`` with its seconds dropped. Without, it is ``other``.
+    """
+    if kind is None:
+        kind = "data" if readings is not None else "other"
+    data = kind == "data"
+    newest = parse_iso(sent).replace(second=0) - timedelta(minutes=age)
+    cur = conn.execute(
+        "INSERT INTO dcs_messages (src_relpath, src_size, src_mtime_ns, status, read_version, "
+        "kind, address, carrier_time, station_name, measure_name, lat, lon, code, newest_time, "
+        "interval_minutes, readings) VALUES (?, 1, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            f"DCS/seed-{address}-{ts_slug(sent)}-{kind}.dcs.json",
+            status,
+            read_version,
+            kind,
+            address,
+            sent,
+            name,
+            measure if data else None,
+            35.0561,
+            -85.3067,
+            code if data else None,
+            format_iso(newest) if data else None,
+            interval if data else None,
+            json.dumps(readings) if data else None,
         ),
     )
     return cur.lastrowid

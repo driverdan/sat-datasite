@@ -574,3 +574,27 @@ def test_text_expires_ignores_discussion_advisory_list():
         ]
     )
     assert naming.emwin_text_expires(body, "2026-12-11T11:14:53Z") is None
+
+
+# ---------------------------------------------------------------- DCS gauge messages
+
+
+@pytest.mark.parametrize(
+    ("name", "expected"),
+    [
+        ("pH-26345100943-A.dcs.json", True),
+        ("notes.txt", False),
+        ("x.json", False),
+        ("pH-26345100943-A.dcs.json.tmp", False),
+        (".dcs.json", False),
+    ],
+)
+def test_dcs_file_names(name, expected):
+    assert naming.is_dcs_file(name) is expected
+
+
+def test_dcs_measures():
+    assert naming.dcs_measure("HG") == ("River stage", "ft", "level")
+    assert naming.dcs_measure("HK") == ("Lake level", "ft", "level")
+    assert naming.dcs_measure("PC") == ("Precipitation", "in", "counter")
+    assert naming.dcs_measure("TW") == ("TW", "", "level")

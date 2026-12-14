@@ -134,6 +134,37 @@ MIGRATIONS: list[str] = [
     ALTER TABLE emwin_text ADD COLUMN read_version INTEGER NOT NULL DEFAULT 0;
     CREATE INDEX emwin_text_by_read_version ON emwin_text (read_version);
     """,
+    # 6: DCS gauge messages, one row per file in DCS/ (change add-dcs-gauges). The readings
+    # of a message are kept whole and merged per request: each reading arrives in up to
+    # eight overlapping messages. Everything from ``kind`` on is NULL until the file is read.
+    """
+    CREATE TABLE dcs_messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        src_relpath TEXT NOT NULL UNIQUE,
+        src_size INTEGER NOT NULL,
+        src_mtime_ns INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',   -- pending | ready | error
+        attempts INTEGER NOT NULL DEFAULT 0,
+        next_attempt_at REAL NOT NULL DEFAULT 0,
+        last_error TEXT,
+        read_version INTEGER NOT NULL DEFAULT 0,  -- version of the read step that read it
+        kind TEXT,                          -- data | missed | other
+        address TEXT,                       -- platform address, 8 hex digits, lower case
+        carrier_time TEXT,                  -- ISO UTC message time (window end when missed)
+        station_name TEXT,
+        measure_name TEXT,
+        lat REAL,
+        lon REAL,
+        code TEXT,                          -- of the first group, data rows only
+        newest_time TEXT,                   -- ISO UTC time of the first reading
+        interval_minutes INTEGER,
+        readings TEXT                       -- JSON array of numbers, newest first
+    );
+    CREATE INDEX dcs_by_time ON dcs_messages (carrier_time);
+    CREATE INDEX dcs_by_address ON dcs_messages (address, carrier_time);
+    CREATE INDEX dcs_by_status ON dcs_messages (status, next_attempt_at);
+    CREATE INDEX dcs_by_read_version ON dcs_messages (read_version);
+    """,
 ]
 
 
@@ -724,4 +755,43 @@ def text_neighbor(
         ORDER BY t.issued_time {order}, t.seq {order} LIMIT 1
         """,
         (key, issued_time, seq),
+    ).fetchone()
+
+
+# ---------------------------------------------------------------- DCS gauge messages
+
+DCS_COLUMNS = """
+    d.kind, d.address, d.carrier_time, d.station_name, d.measure_name, d.lat, d.lon,
+    d.code, d.newest_time, d.interval_minutes, d.readings
+"""
+
+
+def dcs_window(conn: sqlite3.Connection, start: str, end: str) -> list[sqlite3.Row]:
+    """Read messages of every kind timed from ``start`` to ``end`` (ISO UTC, both included).
+
+    The index is named: nothing runs ``ANALYZE``, and without statistics SQLite takes
+    ``dcs_by_status`` and visits every read row, which is the whole table.
+    """
+    return conn.execute(
+        f"""
+        SELECT {DCS_COLUMNS} FROM dcs_messages d INDEXED BY dcs_by_time
+        WHERE d.carrier_time >= ? AND d.carrier_time <= ? AND d.status = 'ready'
+        ORDER BY d.carrier_time
+        """,
+        (start, end),
+    ).fetchall()
+
+
+def dcs_baseline(
+    conn: sqlite3.Connection, address: str, code: str, start: str
+) -> sqlite3.Row | None:
+    """A station's newest message with readings of ``code`` from before ``start``."""
+    return conn.execute(
+        f"""
+        SELECT {DCS_COLUMNS} FROM dcs_messages d INDEXED BY dcs_by_address
+        WHERE d.address = ? AND d.carrier_time < ? AND d.kind = 'data' AND d.code = ?
+          AND d.status = 'ready'
+        ORDER BY d.carrier_time DESC LIMIT 1
+        """,
+        (address, start, code),
     ).fetchone()

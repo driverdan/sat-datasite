@@ -95,3 +95,23 @@ table.catalog tr.local td.office, .local-office { color: var(--local); font-weig
 .expired-label { color: var(--warn); border: 1px solid var(--warn); border-radius: 3px; padding: 0 .3rem; font-size: .75rem; text-transform: uppercase; letter-spacing: .03em; }
 .expired-notice { color: var(--warn); border-left: 3px solid var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); padding: .5rem .75rem; }
 pre.bulletin { font: 13px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 1rem; overflow-x: auto; white-space: pre; tab-size: 8; }
+/* DCS gauges (add-dcs-gauges): the current values, then one inline SVG chart per station. */
+table.gauges td.gauge-value { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.gauge { margin-top: 1.75rem; }
+.gauge h2 { margin-bottom: .25rem; }
+.gauge p { margin: 0 0 .5rem; }
+/* On a narrow screen the chart keeps a readable size and scrolls sideways. */
+.chart-scroll { overflow-x: auto; max-width: 960px; }
+svg.chart { display: block; width: 100%; min-width: 640px; height: auto; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; }
+.chart text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.chart-grid, .chart-tick { stroke: var(--border); stroke-width: 1; }
+.chart-line { fill: none; stroke: var(--accent); stroke-width: 2; stroke-linejoin: round; }
+.chart-point, .chart-bar { fill: var(--accent); }
+/* A value that covers several days: lighter, with a dashed outline. */
+.chart-bar.multi { fill: color-mix(in srgb, var(--accent) 35%, transparent); stroke: var(--accent); stroke-dasharray: 4 3; }
+/* On a narrow screen each station's row becomes a block, so the reading time is not cut off. */
+@media (max-width: 700px) {
+  table.gauges thead { display: none; }
+  table.gauges tr { display: block; padding: .4rem 0; border-bottom: 1px solid var(--border); }
+  table.gauges td { display: block; border: 0; padding: .1rem 0; }
+}

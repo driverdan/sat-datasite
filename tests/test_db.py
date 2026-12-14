@@ -4,7 +4,7 @@ import pytest
 
 from sat_datasite import db
 from sat_datasite.naming import parse_image_file
-from tests.dbseed import add_emwin, add_product, add_scan, add_text
+from tests.dbseed import add_dcs, add_emwin, add_product, add_scan, add_text
 
 FD = ("GOES-19", "Full Disk")
 M1 = ("GOES-19", "Mesoscale 1")
@@ -516,3 +516,94 @@ def test_text_index_and_lookup_visible_only(text):
     assert db.newest_text(text, "afdindin") is None
     row = db.get_text(text, "zfpindin", "2026-12-11T11:14:53Z", "428726")
     assert (row["type"], row["office"], row["suffix"]) == ("ZFP", "IND", "IN")
+
+
+# ---------------------------------------------------------------- DCS gauge messages
+
+RIVER = "244412c2"
+RAIN = "244661a6"
+
+
+def test_migration_6_adds_dcs_table_to_a_version_5_database(tmp_path):
+    c = db.connect(tmp_path / "index.sqlite3")
+    c.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+    for number, sql in enumerate(db.MIGRATIONS[:5], start=1):
+        for statement in db._split_sql(sql):
+            c.execute(statement)
+        c.execute("INSERT INTO schema_version (version) VALUES (?)", (number,))
+    add_text(c, "ZFPINDIN", "2026-12-11T11:14:53Z", "428726")
+    add_emwin(c, "RADALLAK", T, "002141")
+    assert db.migrate(c) == len(db.MIGRATIONS) == 6
+    assert c.execute("SELECT COUNT(*) FROM dcs_messages").fetchone()[0] == 0
+    assert c.execute("SELECT COUNT(*) FROM emwin_text").fetchone()[0] == 1  # untouched
+    assert c.execute("SELECT COUNT(*) FROM emwin_images").fetchone()[0] == 1
+    add_dcs(c, RIVER, "2026-12-11T10:09:30Z", [13.55])
+    with pytest.raises(Exception, match="UNIQUE"):
+        add_dcs(c, RIVER, "2026-12-11T10:09:30Z", [13.55])
+    c.close()
+
+
+def test_dcs_window_returns_read_rows_of_every_kind_in_range(conn):
+    add_dcs(conn, RIVER, "2026-11-11T23:59:59Z", [1.0])  # before the window
+    add_dcs(conn, RIVER, "2026-11-12T00:00:00Z", [2.0])
+    add_dcs(conn, RIVER, "2026-12-11T10:09:30Z", [13.55, 13.53])
+    add_dcs(conn, RAIN, "2026-12-11T10:31:03Z", kind="missed")
+    add_dcs(conn, RAIN, "2026-12-11T09:31:03Z")  # other
+    add_dcs(conn, RIVER, "2026-12-11T12:00:00Z", [3.0])  # exactly at the end
+    add_dcs(conn, RIVER, "2026-12-11T12:00:01Z", [4.0])  # after the end
+    add_dcs(conn, RIVER, "2026-12-11T11:09:30Z", [9.0], status="error")
+    rows = db.dcs_window(conn, "2026-11-12T00:00:00Z", "2026-12-11T12:00:00Z")
+    assert [(r["address"], r["carrier_time"], r["kind"]) for r in rows] == [
+        (RIVER, "2026-11-12T00:00:00Z", "data"),
+        (RAIN, "2026-12-11T09:31:03Z", "other"),
+        (RIVER, "2026-12-11T10:09:30Z", "data"),
+        (RAIN, "2026-12-11T10:31:03Z", "missed"),
+        (RIVER, "2026-12-11T12:00:00Z", "data"),
+    ]
+    row = rows[2]
+    assert (row["code"], row["newest_time"], row["interval_minutes"], row["readings"]) == (
+        "HG",
+        "2026-12-11T10:00:00Z",
+        15,
+        "[13.55, 13.53]",
+    )
+    assert row["station_name"] == "TENNESSEE RIVER AT CHATTANOOGA"
+    assert row["measure_name"] == "Height, river stage"
+
+
+def test_dcs_window_ignores_unread_rows(conn):
+    conn.execute(
+        "INSERT INTO dcs_messages (src_relpath, src_size, src_mtime_ns) VALUES ('DCS/a', 1, 1)"
+    )
+    assert db.dcs_window(conn, "0000", "9999") == []
+
+
+def test_dcs_window_uses_the_time_index(conn):
+    plan = conn.execute(
+        "EXPLAIN QUERY PLAN SELECT d.kind FROM dcs_messages d INDEXED BY dcs_by_time "
+        "WHERE d.carrier_time >= ? AND d.carrier_time <= ? AND d.status = 'ready'",
+        ("a", "b"),
+    ).fetchall()
+    assert any("dcs_by_time" in r["detail"] for r in plan)
+    # The query the page runs names that index.
+    import inspect
+
+    assert "INDEXED BY dcs_by_time" in inspect.getsource(db.dcs_window)
+
+
+def test_dcs_baseline_is_the_newest_data_row_before_the_start(conn):
+    start = "2026-11-12T00:00:00Z"
+    assert db.dcs_baseline(conn, RAIN, "PC", start) is None
+    add_dcs(conn, RAIN, "2026-11-09T10:31:03Z", [5.0], code="PC")
+    add_dcs(conn, RAIN, "2026-11-10T10:31:03Z", [5.5], code="PC")
+    add_dcs(conn, RAIN, "2026-11-11T10:31:03Z", kind="missed")
+    add_dcs(conn, RAIN, "2026-11-11T11:31:03Z", [6.0], code="PC", status="error")
+    add_dcs(conn, RAIN, "2026-11-12T00:00:00Z", [7.0], code="PC")  # not before the start
+    add_dcs(conn, RIVER, "2026-11-11T23:09:30Z", [13.0])  # another station
+    row = db.dcs_baseline(conn, RAIN, "PC", start)
+    assert (row["carrier_time"], row["readings"]) == ("2026-11-10T10:31:03Z", "[5.5]")
+    # A newer message with another code is passed over, and a code never sent finds nothing.
+    add_dcs(conn, RAIN, "2026-11-11T22:31:03Z", [1.0], code="HG")
+    assert db.dcs_baseline(conn, RAIN, "PC", start)["carrier_time"] == "2026-11-10T10:31:03Z"
+    assert db.dcs_baseline(conn, RAIN, "HG", start)["readings"] == "[1.0]"
+    assert db.dcs_baseline(conn, RAIN, "TW", start) is None

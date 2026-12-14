@@ -11,6 +11,9 @@ Design notes (see openspec design D3-D7):
 - ``EMWIN/Text/`` bulletins of catalogued types go into ``emwin_text`` (change add-emwin-text).
   They have no derivatives and no worker job: this process reads each one once, records the
   zone-code prefixes it found and decides ``ready`` or ``hidden`` from the region settings.
+- ``DCS/*.dcs.json`` gauge messages go into ``dcs_messages``, one row per file (change
+  add-dcs-gauges). Like bulletins they have no worker job: this process reads each one once
+  and records the station, the message time and the first group of readings.
 - With a retention period set, a daily prune deletes expired SatDump output and removes its
   own index rows and derivatives, so the guard never sees those deletions (change
   add-retention-prune). It is the only code that deletes from the data directory.
@@ -20,6 +23,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import json
 import logging
 import os
 import signal
@@ -34,10 +38,12 @@ from dataclasses import dataclass, field
 from multiprocessing import get_context
 from pathlib import Path
 
-from . import db, retention
+from . import db, dcs, retention
 from .config import Settings
 from .derivatives import Job, JobResult, make_derivatives
 from .naming import (
+    DCS_MAX_BYTES,
+    DCS_ROOT,
     EMWIN_ROOT,
     EMWIN_TEXT_DIR,
     EMWIN_TEXT_MAX_BYTES,
@@ -57,6 +63,7 @@ from .naming import (
     emwin_text_product,
     emwin_text_visible,
     emwin_text_wanted,
+    is_dcs_file,
     is_satellite_dir,
     is_sector_dir,
     lut_path,
@@ -100,6 +107,20 @@ TEXT_REREAD_SQL = (
 )
 TEXT_CENSUS_TYPES_LOGGED = 30
 
+# DCS gauge messages (change add-dcs-gauges): how many one read step takes.
+DCS_MAX_READS_PER_STEP = 500
+# Version of the read step (what ``dcs.parse_message`` records, and how it decides). Read
+# messages with a lower ``read_version`` are read again, once. Raise it when the parser
+# starts to record something new or decides something differently.
+DCS_READ_VERSION = 1
+# Read messages to read again. The index is named for the same reason as in
+# ``TEXT_REREAD_SQL``. By name, descending, which is newest first: names sort by time.
+DCS_REREAD_SQL = (
+    "SELECT id, src_relpath, attempts FROM dcs_messages INDEXED BY dcs_by_read_version "
+    f"WHERE read_version < {DCS_READ_VERSION} AND status = 'ready' "
+    "ORDER BY src_relpath DESC LIMIT ?"
+)
+
 
 # ------------------------------------------------------------------ walking
 
@@ -131,6 +152,13 @@ class TextFile:
     name: TextName
 
 
+@dataclass(frozen=True)
+class DcsFile:
+    relpath: str
+    size: int
+    mtime_ns: int
+
+
 @dataclass
 class WalkResult:
     # walk roots (``IMAGES``, ``L2``) whose top directory was listed successfully
@@ -149,6 +177,12 @@ class WalkResult:
     text_walked: bool = False
     text_files: dict[str, TextFile] = field(default_factory=dict)
     text_seen: set[str] = field(default_factory=set)
+    # DCS gauge messages. ``dcs_listed`` is True when ``DCS/`` was listed in this walk.
+    # ``dcs_seen`` holds every message name present; ``dcs_files`` only those that were
+    # stat'ed (new or not yet read).
+    dcs_listed: bool = False
+    dcs_files: dict[str, DcsFile] = field(default_factory=dict)
+    dcs_seen: set[str] = field(default_factory=set)
 
     @property
     def images_ok(self) -> bool:
@@ -170,10 +204,13 @@ def walk(
     text: bool = False,
     text_known: frozenset[str] | set[str] = frozenset(),
     text_census: Counter | None = None,
+    dcs_known: frozenset[str] | set[str] = frozenset(),
 ) -> WalkResult:
     """List every scan directory of every root and stat every product PNG.
 
-    ``L2/`` is optional: when it does not exist it is skipped silently.
+    ``L2/`` is optional: when it does not exist it is skipped silently. So are ``EMWIN/``
+    and ``DCS/``. Relpaths in ``dcs_known`` (messages already read) are recorded as present
+    without a stat, like ``text_known``.
 
     With ``text``, wanted ``EMWIN/Text/`` bulletins are collected too. Relpaths in
     ``text_known`` (already read) are recorded as present without a stat. ``text_census``,
@@ -188,7 +225,36 @@ def walk(
     emwin = data_dir / EMWIN_ROOT
     if emwin.is_dir():  # optional, like L2/
         _walk_emwin(emwin, result, text, text_known, text_census)
+    dcs_dir = data_dir / DCS_ROOT
+    if dcs_dir.is_dir():  # optional too
+        _walk_dcs(dcs_dir, result, dcs_known)
     return result
+
+
+def _walk_dcs(root: Path, result: WalkResult, known: frozenset[str] | set[str]) -> None:
+    """List ``DCS/``; names are matched before any stat, and read messages are not stat'ed."""
+    entries = _scandir(root)
+    if entries is None:
+        return
+    result.dcs_listed = True
+    for entry in entries:
+        if not is_dcs_file(entry.name):
+            continue
+        rel = f"{DCS_ROOT}/{entry.name}"
+        result.dcs_seen.add(rel)
+        if rel in known:
+            continue  # read already: messages arrive whole
+        if entry.is_symlink():
+            # As for bulletins: the target is not stat'ed, and the read step checks
+            # containment before opening it.
+            result.dcs_files[rel] = DcsFile(rel, 0, 0)
+            continue
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if entry.is_file(follow_symlinks=False):
+            result.dcs_files[rel] = DcsFile(rel, st.st_size, st.st_mtime_ns)
 
 
 def _add_emwin_file(entry: os.DirEntry, dir_rel: str, name: EmwinName, result: WalkResult) -> None:
@@ -341,6 +407,22 @@ def process_pool_factory(workers: int) -> Executor:
 # ------------------------------------------------------------------ ingestor
 
 
+def read_contained(real_root: str, rel: str, max_bytes: int) -> bytes:
+    """A source file's bytes, for the read steps of this process.
+
+    Raises for a path that resolves outside the data directory, without opening it, and
+    for a file larger than ``max_bytes``.
+    """
+    real = os.path.realpath(os.path.join(real_root, rel))
+    if not real.startswith(real_root + os.sep):
+        raise ValueError("resolves outside the data directory")
+    with open(real, "rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"larger than {max_bytes} bytes")
+    return raw
+
+
 def _table(name: str) -> str:
     if name not in JOB_TABLES:
         raise ValueError(f"not a job table: {name!r}")
@@ -363,6 +445,11 @@ class PassStats:
     text_changed: int = 0
     text_removed: int = 0
     text_removal_skipped: int = 0
+    # DCS gauge messages (dcs_messages)
+    dcs_new: int = 0
+    dcs_changed: int = 0
+    dcs_removed: int = 0
+    dcs_removal_skipped: int = 0
     seconds: float = 0.0
 
 
@@ -552,15 +639,19 @@ class Ingestor:
 
     # ---------------------------------------------------------- index update
 
-    def update_index(self, result: WalkResult, text_rows: dict | None = None) -> PassStats:
+    def update_index(
+        self, result: WalkResult, text_rows: dict | None = None, dcs_rows: dict | None = None
+    ) -> PassStats:
         """Apply a walk to the index: add new, reset changed, remove missing (guarded).
 
         ``text_rows`` is ``load_text_rows()`` when the caller already has it (one read of
-        the table per pass serves both the walk and this update).
+        the table per pass serves both the walk and this update). ``dcs_rows`` likewise.
         """
         stats = PassStats()
         if result.text_walked and text_rows is None:
             text_rows = self.load_text_rows()
+        if dcs_rows is None:
+            dcs_rows = self.load_dcs_rows()
         existing = {
             r["src_relpath"]: r
             for r in self.conn.execute(
@@ -658,6 +749,7 @@ class Ingestor:
             files_to_delete += self._update_emwin(result, stats)
             if result.text_walked:
                 self._update_text(result, text_rows, stats)
+            self._update_dcs(result, dcs_rows, stats)
             self.conn.execute("COMMIT")
         except BaseException:
             self.conn.execute("ROLLBACK")
@@ -929,14 +1021,168 @@ class Ingestor:
     @staticmethod
     def _read_bulletin(real_root: str, rel: str) -> bytes:
         """A bulletin's bytes. Raises for a path outside the data directory, without opening it."""
-        real = os.path.realpath(os.path.join(real_root, rel))
-        if not real.startswith(real_root + os.sep):
-            raise ValueError("resolves outside the data directory")
-        with open(real, "rb") as fh:
-            raw = fh.read(EMWIN_TEXT_MAX_BYTES + 1)
-        if len(raw) > EMWIN_TEXT_MAX_BYTES:
-            raise ValueError(f"larger than {EMWIN_TEXT_MAX_BYTES} bytes")
-        return raw
+        return read_contained(real_root, rel, EMWIN_TEXT_MAX_BYTES)
+
+    # ---------------------------------------------------------- DCS gauge messages
+
+    def load_dcs_rows(self) -> dict:
+        """Every ``dcs_messages`` row by source relpath: what a pass needs, and no more."""
+        return {
+            r["src_relpath"]: r
+            for r in self.conn.execute(
+                "SELECT id, src_relpath, src_size, src_mtime_ns, status FROM dcs_messages"
+            )
+        }
+
+    def _update_dcs(self, result: WalkResult, existing: dict, stats: PassStats) -> None:
+        """Apply the walk's DCS messages to ``dcs_messages``, inside ``update_index``'s transaction.
+
+        New names become ``pending``; ``read_dcs`` takes them from there. A row is removed
+        when its file is gone, guarded with ``DCS`` as one unit of its own.
+        """
+        for rel, f in result.dcs_files.items():
+            row = existing.get(rel)
+            if row is None:
+                self.conn.execute(
+                    "INSERT INTO dcs_messages (src_relpath, src_size, src_mtime_ns) "
+                    "VALUES (?, ?, ?)",
+                    (rel, f.size, f.mtime_ns),
+                )
+                stats.dcs_new += 1
+            elif row["src_size"] != f.size or row["src_mtime_ns"] != f.mtime_ns:
+                self.conn.execute(
+                    "UPDATE dcs_messages SET src_size = ?, src_mtime_ns = ?, status = 'pending', "
+                    "attempts = 0, next_attempt_at = 0, last_error = NULL WHERE id = ?",
+                    (f.size, f.mtime_ns, row["id"]),
+                )
+                stats.dcs_changed += 1
+
+        if not existing:
+            return  # nothing indexed: a data directory with no DCS/ is not worth a word
+        if not result.dcs_listed:
+            log.warning("%s/ is missing or unreadable; keeping its indexed messages", DCS_ROOT)
+            return
+        missing = [row for rel, row in existing.items() if rel not in result.dcs_seen]
+        if not missing:
+            return
+        fraction = self.settings.delete_guard_fraction
+        if len(missing) > fraction * len(existing):
+            stats.dcs_removal_skipped = len(missing)
+            log.warning(
+                "delete guard: %d of %d indexed messages in %s/ are missing at the source "
+                "(more than SATDS_DELETE_GUARD_FRACTION=%s); not removing them. "
+                "Check the data mount, or raise SATDS_DELETE_GUARD_FRACTION for one run.",
+                len(missing),
+                len(existing),
+                DCS_ROOT,
+                fraction,
+            )
+            return
+        self.conn.executemany(
+            "DELETE FROM dcs_messages WHERE id = ?", [(row["id"],) for row in missing]
+        )
+        stats.dcs_removed = len(missing)
+
+    def read_dcs(self, limit: int | None = None) -> int:
+        """Read up to ``limit`` settled message files; return how many were handled.
+
+        Each becomes ``ready`` (read: a data message with its readings, a missed-message
+        notice, or one that gives no readings) or ``error`` (retried with backoff). Runs in
+        this process, like ``read_text``, and has the same shape.
+
+        Unread files come first, in descending order of name: a row has no time before it
+        is read, and names sort by time. What is left of the limit goes to messages an
+        earlier version of this step read (``read_version`` below ``DCS_READ_VERSION``).
+        Those stay ``ready`` until their turn, so the gauge page keeps its values.
+        """
+        if limit is None:
+            limit = DCS_MAX_READS_PER_STEP
+        if limit <= 0 or self.stop_event.is_set():
+            return 0
+        now = self.clock()
+        settled_before_ns = int((now - self.settings.settle_seconds) * 1e9)
+        rows = self.conn.execute(
+            "SELECT id, src_relpath, attempts FROM dcs_messages "
+            "WHERE status IN ('pending', 'error') AND next_attempt_at <= ? AND src_mtime_ns <= ? "
+            "ORDER BY src_relpath DESC LIMIT ?",
+            (now, settled_before_ns, limit),
+        ).fetchall()
+        if len(rows) < limit:
+            again = self.conn.execute(DCS_REREAD_SQL, (limit - len(rows),)).fetchall()
+            if again:
+                log.info(
+                    "reading %d DCS message(s) again for read version %d",
+                    len(again),
+                    DCS_READ_VERSION,
+                )
+                rows += again
+        if not rows:
+            return 0
+        real_root = os.path.realpath(self.data_dir)
+        # Read everything first, as read_text does: the write lock is held for the updates only.
+        failed: list[tuple] = []
+        done: list[tuple] = []
+        for r in rows:
+            rel = r["src_relpath"]
+            try:
+                msg = dcs.parse_message(self._read_message(real_root, rel))
+            except (OSError, ValueError, ArithmeticError, RecursionError) as exc:
+                # Broadcast content: whatever the parser trips on costs one error row,
+                # never the pass (an exception here would leave the whole batch unread).
+                attempts = r["attempts"] + 1
+                log.warning("failed to read %s (attempt %d): %s", rel, attempts, exc)
+                failed.append(
+                    (
+                        attempts,
+                        now + self.backoff(attempts),
+                        f"{type(exc).__name__}: {exc}"[:500],
+                        r["id"],
+                    )
+                )
+                continue
+            if msg.blocks > 1:
+                log.warning("%s holds %d blocks; only the first is read", rel, msg.blocks)
+            done.append(
+                (
+                    DCS_READ_VERSION,
+                    msg.kind,
+                    msg.address,
+                    msg.time,
+                    msg.station_name,
+                    msg.measure_name,
+                    msg.lat,
+                    msg.lon,
+                    msg.code,
+                    msg.newest_time,
+                    msg.interval_minutes,
+                    json.dumps(msg.readings) if msg.readings is not None else None,
+                    r["id"],
+                )
+            )
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self.conn.executemany(
+                "UPDATE dcs_messages SET status = 'error', attempts = ?, next_attempt_at = ?, "
+                "last_error = ? WHERE id = ?",
+                failed,
+            )
+            self.conn.executemany(
+                "UPDATE dcs_messages SET status = 'ready', last_error = NULL, read_version = ?, "
+                "kind = ?, address = ?, carrier_time = ?, station_name = ?, measure_name = ?, "
+                "lat = ?, lon = ?, code = ?, newest_time = ?, interval_minutes = ?, readings = ? "
+                "WHERE id = ?",
+                done,
+            )
+            self.conn.execute("COMMIT")
+        except BaseException:
+            self.conn.execute("ROLLBACK")
+            raise
+        return len(rows)
+
+    @staticmethod
+    def _read_message(real_root: str, rel: str) -> bytes:
+        """A message file's bytes, with the checks ``_read_bulletin`` makes."""
+        return read_contained(real_root, rel, DCS_MAX_BYTES)
 
     def _ensure_scan(self, f: SourceFile) -> int:
         row = self.conn.execute(
@@ -1439,8 +1685,10 @@ class Ingestor:
         text_on = self.settings.emwin_text_enabled
         text_rows = self.load_text_rows() if text_on else None
         census = Counter() if text_on and not self._text_census_logged else None
+        dcs_rows = self.load_dcs_rows()
         result = walk(
             self.data_dir,
+            dcs_known={rel for rel, r in dcs_rows.items() if r["status"] == "ready"},
             text=text_on,
             text_known={
                 rel for rel, r in (text_rows or {}).items() if r["status"] in ("ready", "hidden")
@@ -1450,7 +1698,7 @@ class Ingestor:
         self.last_walk = result
         if not result.images_ok:
             log.warning("cannot list %s/IMAGES; skipping this pass", self.data_dir)
-        stats = self.update_index(result, text_rows)
+        stats = self.update_index(result, text_rows, dcs_rows)
         if census is not None and TEXT_DIR_REL in result.listed_emwin_dirs:
             self._log_text_census(census)
         stats.seconds = time.monotonic() - started
@@ -1487,13 +1735,20 @@ class Ingestor:
         text = dict(
             self.conn.execute("SELECT status, COUNT(*) FROM emwin_text GROUP BY status").fetchall()
         )
+        gauges = dict(
+            self.conn.execute(
+                "SELECT status, COUNT(*) FROM dcs_messages GROUP BY status"
+            ).fetchall()
+        )
         log.info(
             "pass done in %.2fs: new=%d changed=%d removed=%d removal_skipped=%d | "
             "ready=%d/%d pending=%d processing=%d error=%d | "
             "emwin new=%d changed=%d removed=%d removal_skipped=%d "
             "emwin_ready=%d/%d emwin_error=%d | "
             "text new=%d changed=%d removed=%d removal_skipped=%d text_ready=%d/%d text_pending=%d "
-            "text_error=%d",
+            "text_error=%d | "
+            "dcs new=%d changed=%d removed=%d removal_skipped=%d dcs_ready=%d/%d dcs_pending=%d "
+            "dcs_error=%d",
             stats.seconds,
             stats.new,
             stats.changed,
@@ -1519,6 +1774,14 @@ class Ingestor:
             sum(text.values()),
             text.get("pending", 0),
             text.get("error", 0),
+            stats.dcs_new,
+            stats.dcs_changed,
+            stats.dcs_removed,
+            stats.dcs_removal_skipped,
+            gauges.get("ready", 0),
+            sum(gauges.values()),
+            gauges.get("pending", 0),
+            gauges.get("error", 0),
         )
 
     def run_once(self) -> None:
@@ -1529,6 +1792,8 @@ class Ingestor:
                 pass  # a due prune runs to completion; blocked or failed entries do not loop
             while self.read_text():
                 pass  # every settled bulletin; a failed read is not due again, so this ends
+            while self.read_dcs():
+                pass  # likewise for DCS messages
             while True:
                 self.pool_restarted = False
                 self.fill()
@@ -1548,6 +1813,7 @@ class Ingestor:
             while not self.stop_event.is_set():
                 self.walk_and_index()
                 self.read_text()  # one step per pass: a backlog is spread over passes
+                self.read_dcs()
                 self.prune_if_due()
                 deadline = time.monotonic() + self.settings.poll_seconds
                 while not self.stop_event.is_set():

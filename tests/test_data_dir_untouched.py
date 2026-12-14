@@ -3,13 +3,21 @@
 from fastapi.testclient import TestClient
 
 from sat_datasite.web.app import create_app
-from tests.conftest import NOW, add_text_bulletins, make_settings, snapshot
+from tests.conftest import (
+    NOW,
+    RETAIN_NOW,
+    add_dcs_messages,
+    add_text_bulletins,
+    make_settings,
+    snapshot,
+)
 from tests.test_readme import ROUTE_EXAMPLES
 from tests.test_web import FakeStatus, ingest
 
 
 def test_web_never_changes_the_data_directory(settings, tree):
     add_text_bulletins(tree)
+    add_dcs_messages(tree)
     ingest(settings)
     before = snapshot(tree.root)
     app = create_app(settings, status_client=FakeStatus(), clock=lambda: NOW)
@@ -22,6 +30,12 @@ def test_web_never_changes_the_data_directory(settings, tree):
         emwin = client.get("/api/emwin/products").json()["products"]
         g10 = {p["key"]: p for p in emwin}["g10fdius"]["newest"]["urls"]
         assert client.get(g10["original"]).status_code == 200
+    # The gauge routes again with a clock inside the fixture's messages, so that they read
+    # real rows: NOW is before every one of them.
+    app = create_app(settings, status_client=FakeStatus(), clock=lambda: RETAIN_NOW)
+    with TestClient(app) as client:
+        assert client.get("/dcs/").text.count("<svg") == 2
+        assert len(client.get("/api/dcs/stations").json()["stations"]) == 4
     assert snapshot(tree.root) == before
 
 
@@ -46,4 +60,13 @@ def test_text_ingest_and_pages_never_change_the_data_directory(tmp_path, tree):
             assert client.get(p["history_url"]).status_code == 200
             assert client.get(p["newest"]["page_url"]).status_code == 200
             assert client.get(p["newest"]["original_url"]).status_code == 200
+    assert snapshot(tree.root) == before
+
+
+def test_dcs_ingest_never_changes_the_data_directory(settings, tree):
+    """Reading every message file, twice over, with the read-again step in between."""
+    add_dcs_messages(tree)
+    before = snapshot(tree.root)
+    ingest(settings)
+    ingest(settings, clock=lambda: RETAIN_NOW)  # error rows are due again and retried
     assert snapshot(tree.root) == before

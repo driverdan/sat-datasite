@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% block title %}DCS gauges{% endblock %}
+{% block content %}
+  <h1>DCS gauges</h1>
+  <p class="muted">River, lake and rain gauges whose reports are relayed through the GOES Data Collection System.
+    A water level is the gauge's latest reading. Rainfall is the increase of the gauge's counter.
+    The charts cover the last {{ window_days }} days ({{ window_start }} to {{ window_end }}), one value per UTC day.</p>
+  {% if not stations %}
+    <p class="empty">No gauge data has been received in the last {{ window_days }} days.</p>
+  {% else %}
+    <section class="gauge-current">
+      <h2>Current values</h2>
+      <table class="listing gauges">
+        <thead><tr><th>Station</th><th>Measure</th><th>Current</th><th>Reading</th></tr></thead>
+        <tbody>
+          {% for s in stations %}
+            <tr data-station="{{ s.address }}"{% if s.kind %} data-kind="{{ s.kind }}"{% endif %}>
+              <td>{% if s.chart %}<a href="#gauge-{{ s.address }}">{{ s.name }}</a>{% else %}{{ s.name }}{% endif %}</td>
+              {% if not s.current %}
+                <td class="muted" colspan="3">No readings the site can show in this station's messages.</td>
+              {% else %}
+                <td>{{ s.measure }}</td>
+                <td class="gauge-value">
+                  {% if s.value_text %}<strong>{{ s.value_text }}</strong>{% if s.span_text %} <span class="muted">{{ s.span_text }}</span>{% endif %}
+                  {% else %}<span class="muted">not available</span>{% endif %}
+                </td>
+                <td><time datetime="{{ s.current.time }}">{{ utc_label(s.current.time) }}</time> <span class="muted">{{ s.age }}</span></td>
+              {% endif %}
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    {% for s in stations if s.chart %}
+      {% set c = s.chart %}
+      <section class="gauge" id="gauge-{{ s.address }}" data-station="{{ s.address }}">
+        <h2>{{ s.name }}</h2>
+        <p class="muted">{{ s.measure }}{% if s.unit %} ({{ s.unit }}){% endif %}:
+          {% if s.kind == "counter" %}increase per day; a lighter bar covers several days with no reading between them{% else %}last reading of each day{% endif %}.</p>
+        <div class="chart-scroll">
+        <svg class="chart" viewBox="0 0 {{ c.width }} {{ c.height }}" role="img"
+             aria-label="{{ s.name }}: {{ s.measure }}, one value per UTC day, {{ window_start }} to {{ window_end }}">
+          {% for t in c.y_ticks %}
+            <line class="chart-grid" x1="{{ c.left }}" x2="{{ c.right }}" y1="{{ t.y }}" y2="{{ t.y }}"/>
+            <text class="chart-y" x="{{ c.left - 6 }}" y="{{ t.y + 4 }}" text-anchor="end">{{ t.label }}</text>
+          {% endfor %}
+          {% for t in c.x_ticks %}
+            <line class="chart-tick" x1="{{ t.x }}" x2="{{ t.x }}" y1="{{ c.bottom }}" y2="{{ c.bottom + 4 }}"/>
+            <text class="chart-x" x="{{ t.x }}" y="{{ c.bottom + 16 }}" text-anchor="middle">{{ t.label }}</text>
+          {% endfor %}
+          <text class="chart-x" x="{{ c.left - 6 }}" y="{{ c.bottom + 16 }}" text-anchor="end">UTC</text>
+          {% for b in c.bars %}
+            <rect class="chart-bar{% if b.multi %} multi{% endif %}" data-day="{{ b.day }}" x="{{ b.x }}" y="{{ b.y }}" width="{{ b.width }}" height="{{ b.height }}"><title>{{ b.title }}</title></rect>
+          {% endfor %}
+          {% for points in c.segments %}
+            <polyline class="chart-line" points="{{ points }}"/>
+          {% endfor %}
+          {% for p in c.points %}
+            <circle class="chart-point" data-day="{{ p.day }}" cx="{{ p.x }}" cy="{{ p.y }}" r="3.5"><title>{{ p.title }}</title></circle>
+          {% endfor %}
+        </svg>
+        </div>
+      </section>
+    {% endfor %}
+  {% endif %}
+{% endblock %}

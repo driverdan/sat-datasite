@@ -210,3 +210,11 @@ def emwin_text_api_products_url() -> str:
 
 def emwin_text_api_product_url(row: Mapping, **params) -> str:
     return f"/api/emwin/text/products/{quote(row['key'])}" + _query(params)
+
+
+def dcs_url() -> str:
+    return "/dcs/"
+
+
+def dcs_api_url() -> str:
+    return "/api/dcs/stations"

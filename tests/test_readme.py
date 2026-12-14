@@ -59,6 +59,8 @@ ROUTE_EXAMPLES = {
     "GET /api/emwin/text/products/{key}": "/api/emwin/text/products/swody1us?date=2026-12-11",
     "GET /api/emwin/products": "/api/emwin/products",
     "GET /api/emwin/products/{key}": "/api/emwin/products/imgfnt?date=2026-11-20",
+    "GET /dcs/": "/dcs/",
+    "GET /api/dcs/stations": "/api/dcs/stations",
     "GET /api/latest": "/api/latest",
     "GET /api/{sat}/{sector}/products": "/api/goes-19/full-disk/products",
     "GET /api/{sat}/{sector}/products/{key}": "/api/goes-19/full-disk/products/tpw?date=2026-12-11",
