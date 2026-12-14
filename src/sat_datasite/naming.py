@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 SATELLITE_RE = re.compile(r"^GOES-\d+$")
@@ -626,11 +626,15 @@ _TEXT_WANTED_TYPES = (
 # (``     GAZ132>136-149-364.``) would otherwise make the discussion look zoned.
 _UGC_START_RE = re.compile(r"^[A-Z]{2}[CZ](?:\d{3}|ALL)[->](?:[A-Z0-9>\-]*-)?$")
 _UGC_CONT_RE = re.compile(r"^[A-Z0-9>\-]+-$")
-_UGC_END_RE = re.compile(r"\d{6}-$")
+_UGC_END_RE = re.compile(r"(\d{6})-$")
 _UGC_CODE_RE = re.compile(r"([A-Z]{2})[CZ](?=\d{3}|ALL)")
 # Controls (C0, C1) and the characters that reorder or hide text (bidi marks, overrides).
 _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200e\u200f\u202a-\u202e\u2066-\u2069]")
 _HEADLINE_MAX_LINES = 8
+# A zone line's end time further than this from the bulletin's own time is not believed.
+# Real ones are hours to a few days ahead; a nonsense day would otherwise resolve to a
+# date weeks back and hide the bulletin at once.
+EMWIN_TEXT_END_MAX_DISTANCE = timedelta(days=10)
 
 
 @dataclass(frozen=True)
@@ -728,23 +732,68 @@ def decode_emwin_text(raw: bytes) -> str:
     return _CONTROL_RE.sub("", text)
 
 
-def emwin_text_prefixes(body: str) -> tuple[str, ...]:
-    """Sorted zone-code prefixes (``("KS", "MO")``) found in the zone lines of a decoded body.
+def _scan_zone_lines(body: str) -> tuple[set[str], list[str]]:
+    """Zone-code prefixes and end times (``DDHHMM``) found in the zone lines of a decoded body.
 
     Codes in running text do not count: only an unindented line of zone characters that
     starts with a code, and the lines that continue it up to the one ending in the six-digit
-    expiry time.
+    end time. One scan serves the region filter and the end time, so the two cannot disagree
+    about what a zone line is.
     """
-    found: set[str] = set()
+    prefixes: set[str] = set()
+    ends: list[str] = []
     in_zone_line = False
     for raw_line in body.split("\n"):
         line = raw_line.rstrip()
         if _UGC_START_RE.match(line) or (in_zone_line and _UGC_CONT_RE.match(line)):
-            found.update(_UGC_CODE_RE.findall(line))
-            in_zone_line = not _UGC_END_RE.search(line)
+            prefixes.update(_UGC_CODE_RE.findall(line))
+            end = _UGC_END_RE.search(line)
+            # Seven or more digits are not a DDHHMM: the line still ends, with no time.
+            if end and not line[: end.start(1)][-1:].isdigit():
+                ends.append(end.group(1))
+            in_zone_line = end is None
         else:
             in_zone_line = False
-    return tuple(sorted(found))
+    return prefixes, ends
+
+
+def emwin_text_prefixes(body: str) -> tuple[str, ...]:
+    """Sorted zone-code prefixes (``("KS", "MO")``) found in the zone lines of a decoded body."""
+    return tuple(sorted(_scan_zone_lines(body)[0]))
+
+
+def _resolve_end_time(ddhhmm: str, issued: datetime) -> datetime | None:
+    """The date and time a zone line's ``DDHHMM`` means for a bulletin issued at ``issued``.
+
+    The day has no month: it is the one nearest to the issue time, in that month or a
+    neighbour. None for a time that is not a real day, hour and minute, or whose nearest
+    date is further than ``EMWIN_TEXT_END_MAX_DISTANCE`` from the issue time.
+    """
+    day, hour, minute = int(ddhhmm[:2]), int(ddhhmm[2:4]), int(ddhhmm[4:])
+    candidates = []
+    for offset in (-1, 0, 1):
+        months = issued.year * 12 + issued.month - 1 + offset
+        try:
+            candidates.append(
+                datetime(months // 12, months % 12 + 1, day, hour, minute, tzinfo=UTC)
+            )
+        except ValueError:
+            continue  # hour 25, or a day this month lacks
+    if not candidates:
+        return None
+    nearest = min(candidates, key=lambda c: abs(c - issued))
+    return nearest if abs(nearest - issued) <= EMWIN_TEXT_END_MAX_DISTANCE else None
+
+
+def emwin_text_expires(body: str, issued_iso: str) -> str | None:
+    """A bulletin's end time (ISO UTC): the latest usable time of its zone lines, or None.
+
+    A bad time counts as no time, so a bulletin with nothing usable is one without an end
+    time and stays shown (spec: Bulletin end time).
+    """
+    issued = parse_iso(issued_iso)
+    ends = [e for e in (_resolve_end_time(d, issued) for d in _scan_zone_lines(body)[1]) if e]
+    return format_iso(max(ends)) if ends else None
 
 
 def emwin_text_headline(type_: str, body: str) -> str | None:

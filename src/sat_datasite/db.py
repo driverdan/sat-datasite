@@ -125,6 +125,15 @@ MIGRATIONS: list[str] = [
     CREATE INDEX emwin_text_by_key ON emwin_text (key, status, issued_time, seq);
     CREATE INDEX emwin_text_by_status ON emwin_text (status, next_attempt_at);
     """,
+    # 5: a bulletin's end time, from its zone lines (change add-emwin-text-expiry). NULL
+    # means it states none. ``read_version`` is the version of ingest's read step that last
+    # read the row: rows below the current one are read again, once, and stay visible
+    # meanwhile.
+    """
+    ALTER TABLE emwin_text ADD COLUMN expires_time TEXT;
+    ALTER TABLE emwin_text ADD COLUMN read_version INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX emwin_text_by_read_version ON emwin_text (read_version);
+    """,
 ]
 
 
@@ -635,7 +644,7 @@ def emwin_last_received(conn: sqlite3.Connection) -> int | None:
 
 TEXT_COLUMNS = """
     t.product_id, t.key, t.type, t.office, t.suffix, t.issued_time, t.seq,
-    t.src_relpath, t.src_size, t.src_mtime_ns, t.headline
+    t.src_relpath, t.src_size, t.src_mtime_ns, t.headline, t.expires_time
 """
 TEXT_VISIBLE = "t.status = 'ready'"
 

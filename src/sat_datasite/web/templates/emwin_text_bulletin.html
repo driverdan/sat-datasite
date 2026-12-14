@@ -7,7 +7,9 @@
   </nav>
   <h1>{{ e.name }}</h1>
   <p class="muted">Issued <time datetime="{{ e.issued_time }}">{{ utc_label(e.issued_time) }}</time> · sequence {{ e.seq }}
+    {% if e.expires_time %}· <span class="end-time">{{ "expired" if e.past_end else "expires" }} <time datetime="{{ e.expires_time }}">{{ utc_label(e.expires_time) }}</time></span>{% endif %}
     · <a class="original" href="{{ emwin_text_original_url(e) }}">original file</a></p>
+  {% if e.past_end %}<p class="expired-notice" data-expired>This bulletin has expired. It is kept here as a record.</p>{% endif %}
   {% if e.headline %}<p class="bulletin-headline">{{ e.headline }}</p>{% endif %}
   <pre class="bulletin">{{ body }}</pre>
   <div class="pager">

@@ -574,6 +574,23 @@ def test_prune_removes_expired_bulletins_and_their_rows_without_the_guard(
     assert (stats.text_removed, stats.text_removal_skipped) == (0, 0)
 
 
+def test_a_bulletin_past_its_end_time_is_not_past_retention(tmp_path, old_text):
+    """An end time never deletes anything: retention goes by the issue time alone."""
+    settings = cfg(tmp_path, old_text, retention_days=30)
+    ing = index_and_read(settings, Clock(RETAIN_NOW))  # 2026-12-11T12:00:00Z
+    ends = rows(settings, "expires_time")
+    past_end = {TXT_ESF, TXT_SPS}  # ended 2026-12-10T21:00Z and 2026-12-11T04:00Z
+    assert all(ends[n] < "2026-12-11T12:00:00Z" for n in past_end)
+    before = {n: v for n, v in rows(settings, "status, expires_time").items() if "202612" in n}
+    assert ing.prune_if_due() == PRUNE_DONE
+    ing.walk_and_index()
+    ing.close()
+    after = rows(settings, "status, expires_time")
+    assert after == before  # only the November bulletins went
+    for name in past_end:
+        assert (old_text.emwin / "Text" / name).is_file()
+
+
 def test_row_orphaned_by_an_interrupted_prune_is_cleaned_up(tmp_path, old_text):
     settings = cfg(tmp_path, old_text, retention_days=30)
     ing = index_and_read(settings, Clock(RETAIN_NOW))
@@ -664,3 +681,139 @@ def test_read_step_reads_before_taking_the_write_lock(tmp_path, text_tree, monke
     monkeypatch.setattr(Ingestor, "_read_bulletin", staticmethod(spy))
     assert ing.read_text() == TXT_ROWS
     assert in_transaction and not any(in_transaction)
+
+
+# ------------------------------------------------------------------ end time, read version
+
+
+def test_read_records_the_end_time_and_read_version(tmp_path, text_tree):
+    settings = cfg(tmp_path, text_tree)
+    index_and_read(settings).close()
+    ends = rows(settings, "expires_time")
+    assert ends[TXT_ZFP] == "2026-12-12T04:00:00Z"  # -120400-, issued 2026-12-11T11:14:53Z
+    assert ends[TXT_ESF] == "2026-12-10T21:00:00Z"  # two-line zone line ending -102100-
+    assert ends[TXT_HWO] == "2026-12-12T12:00:00Z"
+    assert ends[TXT_SPS] == "2026-12-11T04:00:00Z"  # hidden rows get one too
+    assert ends[TXT_NPW_A] == ends[TXT_NPW_B] == "2026-12-11T21:00:00Z"
+    assert ends[TXT_AFD] is None and ends[TXT_SWODY1] is None and ends[TXT_LSR] is None
+    assert ends[TXT_BIG] is None and ends[TXT_LINK] is None
+    versions = rows(settings, "status, read_version")
+    for name in TXT_READY_IN | TXT_HIDDEN_IN:
+        assert versions[name][1] == ingest.TEXT_READ_VERSION, name
+    for name in TXT_ERROR:
+        assert versions[name] == ("error", 0)
+    assert by_status(settings, "ready") == TXT_READY_IN
+    assert by_status(settings, "hidden") == TXT_HIDDEN_IN
+    assert by_status(settings, "error") == TXT_ERROR
+
+
+def as_read_by_an_earlier_version(settings):
+    """Put the index back to what the version before end times left: read, nothing recorded."""
+    conn = db.connect(settings.db_path)
+    conn.execute("UPDATE emwin_text SET read_version = 0, expires_time = NULL")
+    conn.close()
+
+
+def test_earlier_reads_are_read_again_newest_first_and_stay_visible(tmp_path, text_tree):
+    settings = cfg(tmp_path, text_tree)
+    ing = index_and_read(settings)
+    as_read_by_an_earlier_version(settings)
+    assert ing.read_text(3) == 3
+    ing.close()
+    state = rows(settings, "status, read_version")
+    again = {n for n, (_, version) in state.items() if version == ingest.TEXT_READ_VERSION}
+    # Ordered by issue time, then sequence, among the read rows (the error rows are not).
+    assert again == {TXT_LSR, text_name("PNSINDIN", "500120"), TXT_MCD}
+    # The ones still waiting are as visible as before.
+    assert by_status(settings, "ready") == TXT_READY_IN
+    assert by_status(settings, "hidden") == TXT_HIDDEN_IN
+    assert rows(settings, "expires_time")[TXT_ZFP] is None
+
+
+def test_new_bulletins_are_read_before_earlier_reads(tmp_path, text_tree):
+    settings = cfg(tmp_path, text_tree)
+    ing = index_and_read(settings)
+    as_read_by_an_earlier_version(settings)
+    new = text_name("NOWINDIN", "400000", stamp="20261210000000")  # older than every other
+    write_bulletin(text_tree, new, bulletin("FPUS73 KIND 100000", "NOWIND", "INZ047-100600-"))
+    ing.walk_and_index()
+    assert ing.read_text(1) == 1
+    ing.close()
+    state = rows(settings, "status, read_version, expires_time")
+    assert state[new] == ("ready", ingest.TEXT_READ_VERSION, "2026-12-10T06:00:00Z")
+    assert all(version == 0 for name, (_, version, _) in state.items() if name != new)
+
+
+def test_run_once_finishes_the_reread_and_the_next_run_reads_nothing(
+    tmp_path, text_tree, monkeypatch, caplog
+):
+    monkeypatch.setattr(ingest, "TEXT_MAX_READS_PER_STEP", 4)
+    settings = cfg(tmp_path, text_tree)
+    index_and_read(settings).close()
+    as_read_by_an_earlier_version(settings)
+    before = rows(settings)
+
+    opened: list[str] = []
+    real = Ingestor._read_bulletin
+
+    def counting(real_root, rel):
+        opened.append(rel.rsplit("/", 1)[1])
+        return real(real_root, rel)
+
+    monkeypatch.setattr(Ingestor, "_read_bulletin", staticmethod(counting))
+    with caplog.at_level(logging.INFO):
+        ingestor(settings).run_once()
+    assert caplog.text.count("text bulletin(s) again for read version 1") == 4  # 15 rows, 4 a step
+    caplog.clear()
+    state = rows(settings, "status, read_version, expires_time")
+    for name in TXT_READY_IN | TXT_HIDDEN_IN:
+        assert state[name][1] == ingest.TEXT_READ_VERSION, name
+    for name in TXT_ERROR:  # could never be read: still not shown, and not counted as read
+        assert state[name][:2] == ("error", 0)
+    assert rows(settings) == before  # each is as visible as it was
+    assert state[TXT_ZFP][2] == "2026-12-12T04:00:00Z"
+    assert sorted(set(opened) - TXT_ERROR) == sorted(TXT_READY_IN | TXT_HIDDEN_IN)
+    assert len(opened) == len(set(opened))  # once each
+
+    opened.clear()
+    with caplog.at_level(logging.INFO):
+        ingestor(settings).run_once()
+    assert set(opened) <= TXT_ERROR
+    assert "again for read version" not in caplog.text
+
+
+def test_reread_query_uses_the_read_version_index(tmp_path, text_tree):
+    settings = cfg(tmp_path, text_tree)
+    index_and_read(settings).close()
+    conn = db.connect(settings.db_path)
+    plan = conn.execute(f"EXPLAIN QUERY PLAN {ingest.TEXT_REREAD_SQL}", (500,)).fetchall()
+    conn.close()
+    assert "emwin_text_by_read_version" in " ".join(r["detail"] for r in plan)
+
+
+def test_reread_of_an_unreadable_file_fails_like_any_read(tmp_path, text_tree, caplog):
+    settings = cfg(tmp_path, text_tree)
+    clock = Clock()
+    ing = index_and_read(settings, clock)
+    as_read_by_an_earlier_version(settings)
+    path = text_tree.emwin / "Text" / TXT_AFD
+    path.chmod(0)
+    try:
+        with caplog.at_level(logging.WARNING):
+            while ing.read_text():
+                pass
+        state = rows(settings, "status, attempts, read_version")
+        assert state[TXT_AFD] == ("error", 1, 0)  # not shown until a later read succeeds
+        # The others were still read again in the same step.
+        for name in (TXT_READY_IN | TXT_HIDDEN_IN) - {TXT_AFD}:
+            assert state[name][2] == ingest.TEXT_READ_VERSION, name
+        assert by_status(settings, "ready") == TXT_READY_IN - {TXT_AFD}
+    finally:
+        path.chmod(0o644)
+    os.utime(path, (OLD_MTIME, OLD_MTIME))
+    clock.now = NOW + 61
+    ing.walk_and_index()
+    ing.read_text()
+    ing.close()
+    assert rows(settings, "status, read_version")[TXT_AFD] == ("ready", ingest.TEXT_READ_VERSION)
+    assert by_status(settings, "ready") == TXT_READY_IN

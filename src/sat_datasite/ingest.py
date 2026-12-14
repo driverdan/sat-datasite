@@ -51,6 +51,7 @@ from .naming import (
     emwin_image_id,
     emwin_product,
     emwin_text_census_type,
+    emwin_text_expires,
     emwin_text_headline,
     emwin_text_prefixes,
     emwin_text_product,
@@ -84,6 +85,19 @@ PRUNE_DONE, PRUNE_MORE, PRUNE_BLOCKED = "done", "more", "blocked"
 # many one read step takes, so a backlog never holds up imagery for more than a moment.
 TEXT_DIR_REL = f"{EMWIN_ROOT}/{EMWIN_TEXT_DIR}"
 TEXT_MAX_READS_PER_STEP = 500
+# Version of the read step (what ``read_text`` records from a bulletin). Read bulletins
+# with a lower ``read_version`` are read again, once. Raise it when the step starts to
+# record something new. 1: the end time (change add-emwin-text-expiry).
+TEXT_READ_VERSION = 1
+# Read bulletins to read again, newest first. The index is named because SQLite would
+# otherwise take ``emwin_text_by_status`` and visit every read row on every pass. With it,
+# this is a seek that finds nothing once every row is current.
+TEXT_REREAD_SQL = (
+    "SELECT id, product_id, type, issued_time, src_relpath, attempts "
+    "FROM emwin_text INDEXED BY emwin_text_by_read_version "
+    f"WHERE read_version < {TEXT_READ_VERSION} AND status IN ('ready', 'hidden') "
+    "ORDER BY issued_time DESC, seq DESC, id LIMIT ?"
+)
 TEXT_CENSUS_TYPES_LOGGED = 30
 
 
@@ -825,11 +839,16 @@ class Ingestor:
     # ---------------------------------------------------------- text bulletins
 
     def read_text(self, limit: int | None = None) -> int:
-        """Read up to ``limit`` settled, unread bulletins; return how many were handled.
+        """Read up to ``limit`` settled bulletins; return how many were handled.
 
-        Each becomes ``ready`` or ``hidden`` (read, with its zone prefixes and headline
-        stored) or ``error`` (retried with backoff). Runs in this process: a read is a
-        small local file and a line scan, cheaper than handing it to a worker.
+        Each becomes ``ready`` or ``hidden`` (read, with its zone prefixes, headline and
+        end time stored) or ``error`` (retried with backoff). Runs in this process: a read
+        is a small local file and a line scan, cheaper than handing it to a worker.
+
+        Unread bulletins come first. What is left of the limit goes to bulletins an earlier
+        version of this step read (``read_version`` below ``TEXT_READ_VERSION``), newest
+        first. Those stay ``ready`` or ``hidden`` until their turn, so none leaves the site
+        while it waits. One that can no longer be read fails like any other.
         """
         if limit is None:
             limit = TEXT_MAX_READS_PER_STEP
@@ -838,11 +857,21 @@ class Ingestor:
         now = self.clock()
         settled_before_ns = int((now - self.settings.settle_seconds) * 1e9)
         rows = self.conn.execute(
-            "SELECT id, product_id, type, src_relpath, attempts FROM emwin_text "
+            "SELECT id, product_id, type, issued_time, src_relpath, attempts FROM emwin_text "
             "WHERE status IN ('pending', 'error') AND next_attempt_at <= ? AND src_mtime_ns <= ? "
             "ORDER BY issued_time DESC, seq DESC, id LIMIT ?",
             (now, settled_before_ns, limit),
         ).fetchall()
+        if len(rows) < limit:
+            again = self.conn.execute(TEXT_REREAD_SQL, (limit - len(rows),)).fetchall()
+            if again:
+                # The catch-up after an upgrade is over when this line stops appearing.
+                log.info(
+                    "reading %d text bulletin(s) again for read version %d",
+                    len(again),
+                    TEXT_READ_VERSION,
+                )
+                rows += again
         if not rows:
             return 0
         regions = self.settings.emwin_text_region_set
@@ -874,6 +903,8 @@ class Ingestor:
                     "ready" if visible else "hidden",
                     ",".join(prefixes),
                     emwin_text_headline(r["type"], body),
+                    emwin_text_expires(body, r["issued_time"]),
+                    TEXT_READ_VERSION,
                     r["id"],
                 )
             )
@@ -886,7 +917,7 @@ class Ingestor:
             )
             self.conn.executemany(
                 "UPDATE emwin_text SET status = ?, prefixes = ?, headline = ?, "
-                "last_error = NULL WHERE id = ?",
+                "expires_time = ?, read_version = ?, last_error = NULL WHERE id = ?",
                 done,
             )
             self.conn.execute("COMMIT")

@@ -12,9 +12,9 @@
     <thead><tr><th>Issued</th><th>Headline</th></tr></thead>
     <tbody>
       {% for e in items %}
-        <tr data-bulletin="{{ e.bulletin_id }}">
+        <tr data-bulletin="{{ e.bulletin_id }}"{% if e.past_end %} data-expired{% endif %}>
           <td><a class="bulletin-link" href="{{ emwin_text_page_url(e) }}"><time datetime="{{ e.issued_time }}">{{ utc_label(e.issued_time) }}</time></a></td>
-          <td class="headline">{{ e.headline or "" }}</td>
+          <td class="headline">{% if e.past_end %}<span class="expired-label">Expired</span> {% endif %}{{ e.headline or "" }}</td>
         </tr>
       {% endfor %}
     </tbody>

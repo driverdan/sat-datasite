@@ -101,13 +101,14 @@ def add_text(
     status: str = "ready",
     prefixes: str = "",
     headline: str | None = None,
+    expires_time: str | None = None,
     mtime_ns: int = 1_000_000_000,
 ) -> int:
     """Seed one ``emwin_text`` row. The source file is not created."""
     cur = conn.execute(
         "INSERT INTO emwin_text (product_id, key, type, office, suffix, issued_time, seq, "
-        "src_relpath, src_size, src_mtime_ns, prefixes, headline, status) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)",
+        "src_relpath, src_size, src_mtime_ns, prefixes, headline, status, expires_time) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)",
         (
             product_id,
             product_id.lower(),
@@ -121,6 +122,7 @@ def add_text(
             prefixes,
             headline,
             status,
+            expires_time,
         ),
     )
     return cur.lastrowid

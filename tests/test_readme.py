@@ -87,14 +87,14 @@ def test_documented_routes_respond(settings, tree):
     from fastapi.testclient import TestClient
 
     from sat_datasite.web.app import create_app
-    from tests.conftest import add_text_bulletins
+    from tests.conftest import NOW, add_text_bulletins
     from tests.test_web import FakeStatus, ingest
 
     add_text_bulletins(tree)  # the defaults show its national products
     ingest(settings)
     routes = _documented_routes()
     assert routes, "no routes documented"
-    with TestClient(create_app(settings, status_client=FakeStatus())) as client:
+    with TestClient(create_app(settings, status_client=FakeStatus(), clock=lambda: NOW)) as client:
         latest = client.get("/api/latest").json()["items"][0]["product"]["urls"]
         products = {p["key"]: p for p in client.get("/api/emwin/products").json()["products"]}
         emwin = products["g10fdius"]["newest"]["urls"]  # radallak's newest is the escaping symlink

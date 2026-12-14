@@ -4,9 +4,11 @@
   <h1>EMWIN text bulletins</h1>
   <p class="muted">Forecasts, discussions, watches and warnings, and statements from the GOES EMWIN broadcast.
     {% if enabled %}Showing {% if regions %}regions {{ regions | join(", ") }}{% if national %} and national products{% endif %}{% else %}national products only{% endif %}.{% if local_office %} Products from the local office, <span class="local-office">{{ local_office }}</span>, are listed first in each section.{% endif %}{% endif %}
-    Each row is the newest bulletin of its product. A warning is shown as issued, even after it has expired.</p>
+    Each row is the newest bulletin of its product. A product leaves this list once that bulletin has passed the end time it states; its history is kept.</p>
   {% if not enabled %}
     <p class="empty">Text bulletins are not enabled. Set <code>SATDS_EMWIN_TEXT_REGIONS</code> or <code>SATDS_EMWIN_TEXT_NATIONAL</code>.</p>
+  {% elif not groups and some_past_end %}
+    <p class="empty">No bulletin is current: the newest bulletin of every product has passed its end time.</p>
   {% elif not groups %}
     <p class="empty">No text bulletins have been ingested yet.</p>
   {% endif %}

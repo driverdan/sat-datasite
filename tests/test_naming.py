@@ -494,3 +494,83 @@ def test_text_headline_skips_one_word_section_labels():
 def test_decode_text_drops_controls_and_bidi_marks():
     raw = "...WIND \u202eYROSIVDA\u202c IN\u200f EFFECT...\x85\n".encode()
     assert naming.decode_emwin_text(raw) == "...WIND YROSIVDA IN EFFECT...\n"
+
+
+@pytest.mark.parametrize(
+    ("issued", "body", "expected"),
+    [
+        # Later the same day.
+        ("2026-12-10T09:01:04Z", "TNZ012>017-035>038-101200-\n", "2026-12-10T12:00:00Z"),
+        # The day is in the next month, and the next year.
+        ("2026-12-31T22:00:00Z", "TNZ012-010600-\n", "2027-01-01T06:00:00Z"),
+        # Just before the bulletin's own time: yesterday, not the 10th of next month.
+        ("2026-12-11T00:05:00Z", "TNZ012-102359-\n", "2026-12-10T23:59:00Z"),
+        # Several segments: the latest.
+        (
+            "2026-12-11T11:14:53Z",
+            "INZ047-112100-\nMarion-\n$$\n\nKYZ001>003-121200-\nx\n",
+            "2026-12-12T12:00:00Z",
+        ),
+        # A zone line over two lines: the time is on the last.
+        (
+            "2026-12-11T11:14:53Z",
+            "TXC049-081-083-095-151-235-253-267-281-307-319-327-333-399-\nOKC441-451-112100-\n",
+            "2026-12-11T21:00:00Z",
+        ),
+        # No zone line.
+        ("2026-12-11T11:14:53Z", "Area Forecast Discussion\n...New AVIATION...\n", None),
+        # Not a day, hour and minute.
+        ("2026-12-11T11:14:53Z", "INZ047-322500-\n", None),
+        ("2026-12-11T11:14:53Z", "INZ047-002400-\n", None),
+        ("2026-12-11T11:14:53Z", "INZ047-111260-\n", None),
+        # A longer run of digits: its last six are not a time.
+        ("2026-12-11T11:14:53Z", "INZ047-1121000-\n", None),
+        (
+            "2026-12-11T11:14:53Z",
+            "INZ047-1121000-\nMarion-\n$$\nKYZ001-121200-\n",
+            "2026-12-12T12:00:00Z",
+        ),
+        # A day the nearest months lack: the nearest 30th is in January, too far away.
+        ("2027-02-27T10:00:00Z", "INZ047-301200-\n", None),
+        # Far from the bulletin's time, in either direction.
+        ("2026-12-01T10:00:00Z", "INZ047-201200-\n", None),
+        ("2026-12-01T10:00:00Z", "INZ047-081200-\n", "2026-12-08T12:00:00Z"),
+        # Each side of the 10-day limit.
+        ("2026-12-01T10:00:00Z", "INZ047-111000-\n", "2026-12-11T10:00:00Z"),
+        ("2026-12-01T10:00:00Z", "INZ047-111001-\n", None),
+        ("2026-12-11T10:00:00Z", "INZ047-011000-\n", "2026-12-01T10:00:00Z"),
+        ("2026-12-11T10:00:00Z", "INZ047-010959-\n", None),
+        # One bad time among several segments: the good one is used.
+        (
+            "2026-12-11T11:14:53Z",
+            "INZ047-322500-\nMarion-\n$$\n\nKYZ001>003-121200-\nx\n",
+            "2026-12-12T12:00:00Z",
+        ),
+        # A leap day.
+        ("2028-02-28T20:00:00Z", "INZ047-290600-\n", "2028-02-29T06:00:00Z"),
+    ],
+)
+def test_text_expires(issued, body, expected):
+    assert naming.emwin_text_expires(body, issued) == expected
+
+
+def test_text_expires_bad_time_keeps_zone_codes():
+    body = "INZ047-322500-\n"
+    assert naming.emwin_text_expires(body, "2026-12-11T11:14:53Z") is None
+    assert naming.emwin_text_prefixes(body) == ("IN",)
+    # A run of seven digits still ends the zone line: the next line is not part of it.
+    assert naming.emwin_text_prefixes("INZ047-1121000-\nKYZ001-\n") == ("IN", "KY")
+    assert naming.emwin_text_prefixes("INZ047-1121000-\nKY-\n") == ("IN",)
+
+
+def test_text_expires_ignores_discussion_advisory_list():
+    body = "\n".join(
+        [
+            "GA...Flood Watch from this evening through late Monday night for ",
+            "     GAZ132>136-149-151>154-162-163-165-166-250-264-350-364.",
+            "MARINE...Small Craft Advisory until 10 PM EST this evening for AMZ470-",
+            "     472-474.",
+            "     GAZ132-121200-",
+        ]
+    )
+    assert naming.emwin_text_expires(body, "2026-12-11T11:14:53Z") is None

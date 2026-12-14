@@ -8,7 +8,7 @@ import shutil
 import pytest
 from fastapi.testclient import TestClient
 
-from sat_datasite import db
+from sat_datasite import db, naming
 from sat_datasite.ingest import Ingestor, InlineExecutor
 from sat_datasite.status import ReceiverStatus
 from sat_datasite.web import urls
@@ -978,7 +978,7 @@ def test_text_catalog_order_within_subject(text_settings, tree):
         tree, text_name("ZFPIWXIN", "500300"), bulletin("FPUS53 KIWX 111114", "ZFPIWX", "", "Dry.")
     )
     ingest(text_settings)
-    with TestClient(create_app(text_settings, status_client=FakeStatus())) as c:
+    with TestClient(create_app(text_settings, status_client=FakeStatus(), clock=lambda: NOW)) as c:
         keys = TEXT_PRODUCT_RE.findall(c.get("/emwin/text/").text)
     assert keys[1:4] == ["afdindin", "zfpindin", "zfpiwxin"]
 
@@ -986,13 +986,13 @@ def test_text_catalog_order_within_subject(text_settings, tree):
 def test_text_catalog_empty_and_not_enabled(tmp_path, tree):
     settings = make_settings(tmp_path, tree.root)  # national only: nothing visible here
     ingest(settings)
-    with TestClient(create_app(settings, status_client=FakeStatus())) as c:
+    with TestClient(create_app(settings, status_client=FakeStatus(), clock=lambda: NOW)) as c:
         r = c.get("/emwin/text/")
         assert r.status_code == 200
         assert "No text bulletins have been ingested yet" in r.text
         assert c.get("/api/emwin/text/products").json() == {"products": []}
     off = make_settings(tmp_path, tree.root, emwin_text_national=False)
-    with TestClient(create_app(off, status_client=FakeStatus())) as c:
+    with TestClient(create_app(off, status_client=FakeStatus(), clock=lambda: NOW)) as c:
         r = c.get("/emwin/text/")
         assert r.status_code == 200
         assert "Text bulletins are not enabled" in r.text
@@ -1005,7 +1005,7 @@ def test_text_catalog_lists_nothing_when_web_has_text_off(text_client, text_sett
     off = text_settings.model_copy(
         update={"emwin_text_regions": None, "emwin_text_national": False}
     )
-    with TestClient(create_app(off, status_client=FakeStatus())) as c:
+    with TestClient(create_app(off, status_client=FakeStatus(), clock=lambda: NOW)) as c:
         r = c.get("/emwin/text/")
         assert r.status_code == 200
         assert "Text bulletins are not enabled" in r.text
@@ -1014,7 +1014,9 @@ def test_text_catalog_lists_nothing_when_web_has_text_off(text_client, text_sett
 
 def test_text_catalog_without_db(tmp_path, tree):
     settings = make_settings(tmp_path, tree.root)
-    c = TestClient(create_app(settings, status_client=FakeStatus()))  # no lifespan, no DB
+    c = TestClient(
+        create_app(settings, status_client=FakeStatus(), clock=lambda: NOW)
+    )  # no lifespan, no DB
     assert c.get("/emwin/text/").status_code == 200
     assert c.get("/emwin/text/swody1us/").status_code == 404
 
@@ -1173,6 +1175,7 @@ def test_text_api_shapes(text_client):
         "newest": {
             "id": "20261211T111453Z-500080",
             "issued_time": "2026-12-11T11:14:53Z",
+            "expires_time": None,
             "headline": "NO SEVERE THUNDERSTORM AREAS FORECAST",
             "page_url": "/emwin/text/swody1us/20261211T111453Z-500080/",
             "original_url": "/emwin/text/swody1us/20261211T111453Z-500080/original.txt",
@@ -1188,7 +1191,16 @@ def test_text_api_shapes(text_client):
         "20261211T084706Z-500115",
         "20261211T084706Z-500111",
     ]
-    assert set(one["items"][0]) == {"id", "issued_time", "headline", "page_url", "original_url"}
+    assert set(one["items"][0]) == {
+        "id",
+        "issued_time",
+        "expires_time",
+        "headline",
+        "page_url",
+        "original_url",
+    }
+    assert one["items"][0]["expires_time"] == "2026-12-11T21:00:00Z"
+    assert products["zfpindin"]["newest"]["expires_time"] == "2026-12-12T04:00:00Z"
     assert (
         text_client.get("/api/emwin/text/products/npwindin?date=2026-12-10").json()["items"] == []
     )
@@ -1419,7 +1431,7 @@ def test_local_office_not_named_when_text_is_off(tmp_path, tree):
     off = make_settings(
         tmp_path, tree.root, emwin_text_national=False, emwin_text_local_office="IWX"
     )
-    with TestClient(create_app(off, status_client=FakeStatus())) as c:
+    with TestClient(create_app(off, status_client=FakeStatus(), clock=lambda: NOW)) as c:
         r = c.get("/emwin/text/")
         assert "Text bulletins are not enabled" in r.text
         assert "local office" not in r.text and "IWX" not in r.text
@@ -1444,7 +1456,157 @@ def test_local_flag_in_api_and_order_unchanged(text_settings):
         assert c.get("/api/emwin/text/products/zfpiwxin").json()["product"]["local"] is True
         assert c.get("/api/emwin/text/products/zfpindin").json()["product"]["local"] is False
     plain = text_settings.model_copy(update={"emwin_text_local_office": None})
-    with TestClient(create_app(plain, status_client=FakeStatus())) as c:
+    with TestClient(create_app(plain, status_client=FakeStatus(), clock=lambda: NOW)) as c:
         assert [p["key"] for p in c.get("/api/emwin/text/products").json()["products"]] == [
             p["key"] for p in products
         ]
+
+
+# ------------------------------------------------------------------ expired bulletins
+# (change add-emwin-text-expiry)
+
+
+def at(iso: str) -> float:
+    return naming.parse_iso(iso).timestamp()
+
+
+class MovableClock:
+    def __init__(self, iso: str):
+        self.now = at(iso)
+
+    def __call__(self) -> float:
+        return self.now
+
+
+EXPIRY_NOW = "2026-12-13T12:00:00Z"
+TEXT_EXPIRED_RE = re.compile(r'data-bulletin="([^"]+)" data-expired')
+
+
+@contextlib.contextmanager
+def seeded_text_client(tmp_path, tree, seed, now=EXPIRY_NOW):
+    """A client over an index holding only the ``seed`` rows: ``(product ID, issued, end, seq)``."""
+    settings = make_settings(tmp_path, tree.root, emwin_text_regions="TN")
+    conn = db.connect(settings.db_path)
+    db.migrate(conn)
+    for product_id, issued, end, seq in seed:
+        dbseed.add_text(conn, product_id, issued, seq, expires_time=end)
+    conn.commit()
+    conn.close()
+    clock = MovableClock(now)
+    with TestClient(create_app(settings, status_client=FakeStatus(), clock=clock)) as c:
+        c.clock = clock
+        yield c
+
+
+EXPIRY_SEED = [
+    # Newest bulletin ended three days ago.
+    ("SPSMRXTN", "2026-12-10T09:01:04Z", "2026-12-10T12:00:00Z", "355190"),
+    # Ends in six hours.
+    ("ZFPMRXTN", "2026-12-13T09:00:00Z", "2026-12-13T18:00:00Z", "400001"),
+    # No end time, three days old.
+    ("AFDMRXTN", "2026-12-10T10:00:00Z", None, "400002"),
+    # Newest is expired, an older one still has a later end time, a third has none.
+    ("NPWMRXTN", "2026-12-12T10:00:00Z", "2026-12-12T11:00:00Z", "400005"),
+    ("NPWMRXTN", "2026-12-12T08:00:00Z", "2026-12-14T00:00:00Z", "400004"),
+    ("NPWMRXTN", "2026-12-12T06:00:00Z", None, "400003"),
+    # The only product under Reports & statements, expired like any other type.
+    ("PNSMRXTN", "2026-12-12T12:00:00Z", "2026-12-13T00:00:00Z", "400006"),
+]
+
+
+def test_catalog_leaves_out_products_whose_newest_bulletin_is_expired(tmp_path, tree):
+    with seeded_text_client(tmp_path, tree, EXPIRY_SEED) as c:
+        r = c.get("/emwin/text/")
+        assert r.status_code == 200
+        # The discussion has no end time; the forecast has not reached its own. The
+        # advisory is not brought back by its older bulletin.
+        assert TEXT_PRODUCT_RE.findall(r.text) == ["afdmrxtn", "zfpmrxtn"]
+        assert TEXT_SUBJECT_RE.findall(r.text) == ["Forecasts"]
+        assert "No bulletin is current" not in r.text
+        products = c.get("/api/emwin/text/products").json()["products"]
+        assert [p["key"] for p in products] == ["afdmrxtn", "zfpmrxtn"]
+        assert products[1]["newest"]["expires_time"] == "2026-12-13T18:00:00Z"
+        assert products[0]["newest"]["expires_time"] is None
+
+
+def test_bulletin_with_no_end_time_is_listed_at_any_age(tmp_path, tree):
+    seed = [("AFDMRXTN", "2026-11-03T12:00:00Z", None, "400002")]  # 40 days old
+    with seeded_text_client(tmp_path, tree, seed) as c:
+        assert TEXT_PRODUCT_RE.findall(c.get("/emwin/text/").text) == ["afdmrxtn"]
+        assert "data-expired" not in c.get("/emwin/text/afdmrxtn/").text
+
+
+def test_catalog_says_when_every_product_is_expired(tmp_path, tree):
+    with seeded_text_client(tmp_path, tree, EXPIRY_SEED[:1]) as c:
+        r = c.get("/emwin/text/")
+        assert r.status_code == 200
+        assert TEXT_PRODUCT_RE.findall(r.text) == []
+        assert "No bulletin is current" in r.text
+        assert "No text bulletins have been ingested yet" not in r.text
+        assert c.get("/api/emwin/text/products").json() == {"products": []}
+
+
+def test_bulletin_expires_while_the_site_is_running(tmp_path, tree):
+    with seeded_text_client(tmp_path, tree, EXPIRY_SEED[:1], now="2026-12-10T11:59:00Z") as c:
+        assert TEXT_PRODUCT_RE.findall(c.get("/emwin/text/").text) == ["spsmrxtn"]
+        assert [p["key"] for p in c.get("/api/emwin/text/products").json()["products"]] == [
+            "spsmrxtn"
+        ]
+        c.clock.now = at("2026-12-10T12:00:00Z")  # nothing else changes
+        assert TEXT_PRODUCT_RE.findall(c.get("/emwin/text/").text) == []
+        assert c.get("/api/emwin/text/products").json() == {"products": []}
+
+
+def test_expired_product_keeps_its_history_and_api(tmp_path, tree):
+    with seeded_text_client(tmp_path, tree, EXPIRY_SEED) as c:
+        r = c.get("/emwin/text/spsmrxtn/")
+        assert r.status_code == 200
+        assert TEXT_BULLETIN_RE.findall(r.text) == ["20261210T090104Z-355190"]
+        assert TEXT_EXPIRED_RE.findall(r.text) == ["20261210T090104Z-355190"]
+        assert "Expired" in r.text
+        one = c.get("/api/emwin/text/products/spsmrxtn").json()
+        assert one["product"]["key"] == "spsmrxtn"
+        assert [(i["id"], i["expires_time"]) for i in one["items"]] == [
+            ("20261210T090104Z-355190", "2026-12-10T12:00:00Z")
+        ]
+
+
+def test_history_marks_only_bulletins_past_their_end_time(tmp_path, tree):
+    with seeded_text_client(tmp_path, tree, EXPIRY_SEED) as c:
+        r = c.get("/emwin/text/npwmrxtn/")
+        assert len(TEXT_BULLETIN_RE.findall(r.text)) == 3
+        assert TEXT_EXPIRED_RE.findall(r.text) == ["20261212T100000Z-400005"]
+        items = c.get("/api/emwin/text/products/npwmrxtn").json()["items"]
+        assert [i["expires_time"] for i in items] == [
+            "2026-12-12T11:00:00Z",
+            "2026-12-14T00:00:00Z",
+            None,
+        ]
+        assert "Expired" not in c.get("/emwin/text/afdmrxtn/").text
+
+
+@pytest.mark.parametrize(
+    ("now", "key", "end_text", "expired"),
+    [
+        ("2026-12-15T00:00:00Z", "zfpindin", "expired", True),
+        ("2026-12-11T22:00:00Z", "zfpindin", "expires", False),
+        ("2026-12-15T00:00:00Z", "afdindin", None, False),
+    ],
+)
+def test_bulletin_page_shows_the_end_time(text_settings, now, key, end_text, expired):
+    ingest(text_settings)
+    app = create_app(text_settings, status_client=FakeStatus(), clock=lambda: at(now))
+    with TestClient(app) as c:
+        newest = c.get(f"/api/emwin/text/products/{key}").json()["items"][0]
+        r = c.get(newest["page_url"])
+        assert r.status_code == 200
+        assert ("data-expired" in r.text) is expired
+        assert ("This bulletin has expired" in r.text) is expired
+        if end_text:
+            assert 'datetime="2026-12-12T04:00:00Z">2026-12-12 04:00:00 UTC' in r.text
+            assert f'<span class="end-time">{end_text} ' in r.text
+            assert ".TODAY...Sunny. Highs in the mid 40s." in r.text  # the full text, either way
+        else:
+            assert "end-time" not in r.text
+        # Expiry never takes the page or the original away.
+        assert c.get(newest["original_url"]).status_code == 200

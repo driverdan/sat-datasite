@@ -431,6 +431,43 @@ def test_migration_4_adds_text_table_to_a_version_3_database(tmp_path):
     c.close()
 
 
+def test_migration_5_adds_end_time_to_a_version_4_database(tmp_path):
+    c = db.connect(tmp_path / "index.sqlite3")
+    c.execute("CREATE TABLE schema_version (version INTEGER NOT NULL)")
+    for number, sql in enumerate(db.MIGRATIONS[:4], start=1):
+        for statement in db._split_sql(sql):
+            c.execute(statement)
+        c.execute("INSERT INTO schema_version (version) VALUES (?)", (number,))
+    # Rows as the earlier version left them: read, with no end time recorded.
+    for seq, status in (("428726", "ready"), ("428730", "hidden"), ("428734", "error")):
+        c.execute(
+            "INSERT INTO emwin_text (product_id, key, type, office, suffix, issued_time, seq, "
+            "src_relpath, src_size, src_mtime_ns, prefixes, status) "
+            "VALUES ('ZFPINDIN', 'zfpindin', 'ZFP', 'IND', 'IN', '2026-12-11T11:14:53Z', ?, "
+            "?, 1, 1, 'IN', ?)",
+            (seq, f"EMWIN/Text/{seq}.txt", status),
+        )
+    assert db.migrate(c) == len(db.MIGRATIONS)
+    rows = c.execute(
+        "SELECT status, prefixes, expires_time, read_version FROM emwin_text ORDER BY seq"
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [
+        ("ready", "IN", None, 0),
+        ("hidden", "IN", None, 0),
+        ("error", "IN", None, 0),
+    ]
+    # Still visible, and read as a bulletin with no end time.
+    assert db.newest_text(c, "zfpindin")["expires_time"] is None
+    c.close()
+
+
+def test_migrations_hold_one_statement_per_semicolon():
+    # migrate() splits on ";", so one inside a comment would cut a statement in two.
+    for sql in db.MIGRATIONS:
+        for statement in db._split_sql(sql):
+            assert statement.split(None, 1)[0].upper() in {"CREATE", "ALTER", "UPDATE", "DROP"}
+
+
 W = "2026-12-11T08:47:06Z"
 
 

@@ -65,8 +65,8 @@ EMWIN text bulletins are under `/emwin/text/`. Their `{key}` is the 8-character 
 | `GET /emwin/{key}/loop/` | Animated loop of an EMWIN product, as for imagery. Query: `frames=1..48`, `end={id}`. |
 | `GET /img/emwin/{key}/{id}/{thumb,display}.{version}.webp` | EMWIN derivative image; caching and redirects as for imagery. |
 | `GET /img/emwin/{key}/{id}/original.{version}.{gif,jpg,png}` | Original EMWIN or LRIT file, byte-identical, with its own extension. Cached for one day. |
-| `GET /emwin/text/` | EMWIN text products that have a bulletin for the configured regions, grouped by subject (Watches, warnings & advisories, Forecasts, Marine, Reports & statements, National), each with its newest bulletin. |
-| `GET /emwin/text/{key}/` | One text product's bulletins, newest first. Query: `date=YYYY-MM-DD`, `page=N`. |
+| `GET /emwin/text/` | EMWIN text products for the configured regions whose newest bulletin has not passed its end time, grouped by subject (Watches, warnings & advisories, Forecasts, Marine, Reports & statements, National), each with that bulletin. |
+| `GET /emwin/text/{key}/` | One text product's bulletins, newest first, expired ones included and marked. Query: `date=YYYY-MM-DD`, `page=N`. |
 | `GET /emwin/text/{key}/{id}/` | One bulletin as fixed-width text, with older and newer links. |
 | `GET /emwin/text/{key}/{id}/original.txt` | The bulletin's source file, byte-identical, as `text/plain`. Cached for one day. |
 | `GET /api/latest` | JSON: latest default-product image per satellite/sector. |
@@ -77,8 +77,8 @@ EMWIN text bulletins are under `/emwin/text/`. Their `{key}` is the 8-character 
 | `GET /api/emwin/products` | JSON: EMWIN products with subject, display name and newest image. |
 | `GET /api/emwin/products/{key}` | JSON: one EMWIN product's images, paginated. Same query parameters as its history page. |
 | `GET /api/emwin/products/{key}/loop` | JSON: loop frames of one EMWIN product, in the same shape. Query: `frames=1..48`, `end={id}`. |
-| `GET /api/emwin/text/products` | JSON: text products with subject, display name, type, office, `local` (true for a product of the local office) and newest bulletin. |
-| `GET /api/emwin/text/products/{key}` | JSON: one text product's bulletins, paginated. Same query parameters as its history page. |
+| `GET /api/emwin/text/products` | JSON: text products with subject, display name, type, office, `local` (true for a product of the local office) and newest bulletin. Products whose newest bulletin is expired are left out, as on the catalog page. Each bulletin has `expires_time`, its end time or `null`. |
+| `GET /api/emwin/text/products/{key}` | JSON: one text product's bulletins, paginated, expired ones included. Same query parameters as its history page. |
 | `GET /api/status` | JSON: receiver lock state, SNR, BER, and last-received time and stale flag per satellite/sector. |
 | `GET /partials/overview`, `GET /partials/status` | HTML fragments used for auto-refresh. |
 | `GET /healthz` | `200` when the index database can be read, otherwise `503`. |
@@ -174,7 +174,7 @@ A region is the two-letter prefix of a zone code. A bulletin is shown when:
 
 `US` is not a region: national products have their own switch, `SATDS_EMWIN_TEXT_NATIONAL`. A code that is not a known state or marine area is accepted, and ingest logs a warning in case it is a typo.
 
-Every bulletin of a shown type is read once when it arrives, whatever the regions are, and the zone prefixes found are kept in the index. So changing either setting and restarting ingest shows or hides the bulletins already received; nothing is read again. Bulletins are served straight from SatDump's files and expire with [retention](#retention).
+Every bulletin of a shown type is read once when it arrives, whatever the regions are, and the zone prefixes found are kept in the index. So changing either setting and restarting ingest shows or hides the bulletins already received, without reading them again. An upgrade that records something new from each bulletin reads them all again once, 500 every pass; they stay on the site meanwhile. Bulletins are served straight from SatDump's files and are deleted with [retention](#retention).
 
 **Local office.** Set `SATDS_EMWIN_TEXT_LOCAL_OFFICE` to your forecast office's three-letter code, as shown in the catalog's Office column, and restart web:
 
@@ -186,7 +186,15 @@ That office's products are then listed first in each section of `/emwin/text/`, 
 
 The local office never widens the regions. A bulletin from your office that names only zones outside `SATDS_EMWIN_TEXT_REGIONS` stays hidden; add that state to the regions to see it. Only web reads this setting: a malformed value stops web at startup with a message, and ingest runs on regardless.
 
-A warning's page shows the bulletin as issued. Nothing marks a warning that has since expired or been cancelled, so check the issue time.
+**Expired bulletins.** Most regional bulletins state when they end: their zone line finishes with a day and time in UTC, so `GAZ033-048>050-121200-` ends on the 12th at 12:00. Once that time passes, the bulletin is expired:
+
+- Its product leaves `/emwin/text/` and `/api/emwin/text/products`, until the office issues a newer bulletin. Only the newest bulletin of a product counts.
+- Its history page (`/emwin/text/{key}/`) and bulletin pages stay where they were, marked "Expired". An expired product has no link from the catalog and is not in the JSON product list. Keep its URL, or request `/api/emwin/text/products/{key}` with its key.
+- The rule is the same for every type. A Public Information Statement with a 12-hour end time leaves the list like a warning does.
+
+A bulletin with no end time never expires and is listed whatever its age. That covers bulletins with no zone line (all national products, forecast discussions, storm reports) and the rare one whose end time is not a real day and time or falls more than 10 days from its issue time.
+
+A cancelled warning is not marked as such: the cancellation is a newer bulletin of the same product, which replaces it in the catalog. A routine forecast can be missing from the catalog for a while if its replacement arrives after its end time.
 
 ### Retention
 

@@ -8,6 +8,7 @@ import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from datetime import date as date_cls
 from pathlib import Path
 
@@ -33,6 +34,7 @@ from ..naming import (
     emwin_image_id,
     emwin_product,
     emwin_text_product,
+    format_iso,
     lut_file,
     parse_emwin_image_id,
     parse_iso,
@@ -316,6 +318,17 @@ def create_app(
 
     local_office = settings.emwin_text_local_office_code
 
+    def text_past_end(row) -> bool:
+        """Whether a bulletin has passed the end time it states ("Expired" on the pages).
+
+        Decided here, per request, from the clock: nothing is stored, so a bulletin drops
+        off the catalog when its end time passes, with no ingest pass in between. One with
+        no end time never does. This is presentation only: the row stays ``ready``, and its
+        page, original and place in the history are unchanged.
+        """
+        end = row["expires_time"]
+        return end is not None and end <= format_iso(datetime.fromtimestamp(clock(), UTC))
+
     def text_entry(row) -> dict | None:
         """A bulletin row plus its catalog name and subject, looked up now (never stored).
 
@@ -330,18 +343,28 @@ def create_app(
             "name": product.name,
             "subject": product.subject,
             "bulletin_id": urls.text_id(row),
+            "past_end": text_past_end(row),
             # A national product's "office" is a product designator (DY1), never an office.
             "local": not product.national and row["office"] == local_office,
         }
 
-    def text_catalog(conn, *, local_first: bool = False) -> list[tuple[str, list[dict]]]:
-        """Newest bulletin of every visible product, by subject, then by name within one.
+    def text_catalog(
+        conn, *, local_first: bool = False
+    ) -> tuple[list[tuple[str, list[dict]]], bool]:
+        """Newest bulletin of every listed product, by subject, then by name within one.
+
+        A product is listed unless its newest visible bulletin is past its end time. An
+        older bulletin with a later end time does not bring it back: showing that one would
+        resurrect a warning once its cancellation notice had lapsed.
+
+        Also returns whether products were left out for that reason, for the empty message.
 
         ``local_first`` puts the local office's products at the head of each subject. Only
         the catalog page asks for it: the API list keeps one order whatever the setting.
         """
         rows = db.text_product_index(conn) if conn is not None else []
-        entries = [e for e in map(text_entry, rows) if e is not None]
+        known = [e for e in map(text_entry, rows) if e is not None]
+        entries = [e for e in known if not e["past_end"]]
         order = {subj: i for i, subj in enumerate(EMWIN_TEXT_SUBJECTS)}
         groups: dict[str, list[dict]] = {}
 
@@ -350,7 +373,8 @@ def create_app(
 
         for e in sorted(entries, key=sort_key):
             groups.setdefault(e["subject"], []).append(e)
-        return sorted(groups.items(), key=lambda g: order.get(g[0], len(order)))
+        listed = sorted(groups.items(), key=lambda g: order.get(g[0], len(order)))
+        return listed, len(entries) < len(known)
 
     def require_text_product(conn, key: str) -> dict:
         row = db.newest_text(conn, key) if conn is not None else None
@@ -407,6 +431,7 @@ def create_app(
         return {
             "id": e["bulletin_id"],
             "issued_time": e["issued_time"],
+            "expires_time": e["expires_time"],
             "headline": e["headline"],
             "page_url": urls.emwin_text_page_url(e),
             "original_url": urls.emwin_text_original_url(e),
@@ -575,7 +600,7 @@ def create_app(
         return {
             "products": [
                 {**text_product_json(e), "newest": text_bulletin_json(e)}
-                for _subject, entries in text_catalog(conn)
+                for _subject, entries in text_catalog(conn)[0]
                 for e in entries
             ]
         }
@@ -761,15 +786,17 @@ def create_app(
     # product key (and before /{sat}/{sector}/..., like every EMWIN page).
     @app.get("/emwin/text/", response_class=HTMLResponse)
     async def text_catalog_page(request: Request, conn=Conn):
+        # Off here but not yet in ingest (it applies settings at its next start): the page
+        # says "not enabled" and lists nothing.
+        groups, some_past_end = (
+            text_catalog(conn, local_first=True) if settings.emwin_text_enabled else ([], False)
+        )
         return templates.TemplateResponse(
             request,
             "emwin_text_catalog.html",
             {
-                # Off here but not yet in ingest (it applies settings at its next start):
-                # the page says "not enabled" and lists nothing.
-                "groups": (
-                    text_catalog(conn, local_first=True) if settings.emwin_text_enabled else []
-                ),
+                "groups": groups,
+                "some_past_end": some_past_end,
                 "enabled": settings.emwin_text_enabled,
                 "regions": sorted(settings.emwin_text_region_set),
                 "national": settings.emwin_text_national,
