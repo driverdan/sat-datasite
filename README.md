@@ -32,6 +32,7 @@ All settings are environment variables with the `SATDS_` prefix.
 | `SATDS_EMWIN_TEXT_REGIONS` | `unset` | Regions whose EMWIN text bulletins are shown: two-letter codes, comma separated, such as `GA,TN,AM`. US states and marine areas. When unset or empty, no regional bulletin is shown. See [EMWIN text bulletins](#emwin-text-bulletins). |
 | `SATDS_EMWIN_TEXT_NATIONAL` | `True` | Show national text products (convective and fire weather outlooks, national forecast discussions, space weather, tsunami messages, high seas forecasts). With this off and no regions set, `EMWIN/Text/` is not indexed at all. |
 | `SATDS_EMWIN_TEXT_LOCAL_OFFICE` | `unset` | Your NWS forecast office, as its three-letter code (`MRX`; `KMRX` also works). Its products are listed first in each section of the text catalog and highlighted. It never changes which bulletins are shown. See [EMWIN text bulletins](#emwin-text-bulletins). |
+| `SATDS_EMWIN_TEXT_MAX_AGE_HOURS` | `36` | Whole hours after which a text bulletin that states no end time counts as expired and its product leaves the text catalog, from 1 to 8760. `0` turns the limit off; that differs from `SATDS_RETENTION_DAYS`, where `0` is an error. See [Expired bulletins](#emwin-text-bulletins). |
 | `SATDS_HEALTH_STALE_PASSES` | `8` | Ingest is unhealthy if no pass has completed within this many poll intervals. |
 | `SATDS_STALE_MINUTES_FULL_DISK` | `90` | A Full Disk feed is stale after this many minutes without a new file. |
 | `SATDS_STALE_MINUTES_MESOSCALE` | `45` | A Mesoscale feed is stale after this many minutes without a new file. |
@@ -65,7 +66,7 @@ EMWIN text bulletins are under `/emwin/text/`. Their `{key}` is the 8-character 
 | `GET /emwin/{key}/loop/` | Animated loop of an EMWIN product, as for imagery. Query: `frames=1..48`, `end={id}`. |
 | `GET /img/emwin/{key}/{id}/{thumb,display}.{version}.webp` | EMWIN derivative image; caching and redirects as for imagery. |
 | `GET /img/emwin/{key}/{id}/original.{version}.{gif,jpg,png}` | Original EMWIN or LRIT file, byte-identical, with its own extension. Cached for one day. |
-| `GET /emwin/text/` | EMWIN text products for the configured regions whose newest bulletin has not passed its end time, grouped by subject (Watches, warnings & advisories, Forecasts, Marine, Reports & statements, National), each with that bulletin. |
+| `GET /emwin/text/` | EMWIN text products for the configured regions whose newest bulletin is not expired (past its end time, or with none and older than `SATDS_EMWIN_TEXT_MAX_AGE_HOURS`), grouped by subject (Watches, warnings & advisories, Forecasts, Marine, Reports & statements, National), each with that bulletin. |
 | `GET /emwin/text/{key}/` | One text product's bulletins, newest first, expired ones included and marked. Query: `date=YYYY-MM-DD`, `page=N`. |
 | `GET /emwin/text/{key}/{id}/` | One bulletin as fixed-width text, with older and newer links. |
 | `GET /emwin/text/{key}/{id}/original.txt` | The bulletin's source file, byte-identical, as `text/plain`. Cached for one day. |
@@ -77,7 +78,7 @@ EMWIN text bulletins are under `/emwin/text/`. Their `{key}` is the 8-character 
 | `GET /api/emwin/products` | JSON: EMWIN products with subject, display name and newest image. |
 | `GET /api/emwin/products/{key}` | JSON: one EMWIN product's images, paginated. Same query parameters as its history page. |
 | `GET /api/emwin/products/{key}/loop` | JSON: loop frames of one EMWIN product, in the same shape. Query: `frames=1..48`, `end={id}`. |
-| `GET /api/emwin/text/products` | JSON: text products with subject, display name, type, office, `local` (true for a product of the local office) and newest bulletin. Products whose newest bulletin is expired are left out, as on the catalog page. Each bulletin has `expires_time`, its end time or `null`. |
+| `GET /api/emwin/text/products` | JSON: text products with subject, display name, type, office, `local` (true for a product of the local office) and newest bulletin. Products whose newest bulletin is expired are left out, as on the catalog page. Each bulletin has `expires_time`, the end time it states, or `null` when it states none; the maximum age is not reflected in it. |
 | `GET /api/emwin/text/products/{key}` | JSON: one text product's bulletins, paginated, expired ones included. Same query parameters as its history page. |
 | `GET /api/status` | JSON: receiver lock state, SNR, BER, and last-received time and stale flag per satellite/sector. |
 | `GET /partials/overview`, `GET /partials/status` | HTML fragments used for auto-refresh. |
@@ -192,7 +193,12 @@ The local office never widens the regions. A bulletin from your office that name
 - Its history page (`/emwin/text/{key}/`) and bulletin pages stay where they were, marked "Expired". An expired product has no link from the catalog and is not in the JSON product list. Keep its URL, or request `/api/emwin/text/products/{key}` with its key.
 - The rule is the same for every type. A Public Information Statement with a 12-hour end time leaves the list like a warning does.
 
-A bulletin with no end time never expires and is listed whatever its age. That covers bulletins with no zone line (all national products, forecast discussions, storm reports) and the rare one whose end time is not a real day and time or falls more than 10 days from its issue time.
+A bulletin with no end time expires once it is 36 hours old, counted from its own time. That covers bulletins with no zone line (all national products, forecast discussions, storm reports) and the rare one whose end time is not a real day and time or falls more than 10 days from its issue time. A bulletin that does state an end time is never affected, however old it is.
+
+- Change the limit with `SATDS_EMWIN_TEXT_MAX_AGE_HOURS` and restart web. `0` turns it off: such a bulletin is then listed whatever its age. Only web reads this setting: a malformed value stops web at startup with a message, and ingest runs on regardless.
+- `expires_time` in the JSON API stays `null` for these bulletins, since they state no end time. A client that wants the same rule adds the limit to `issued_time`.
+- The default is 36 hours because some products come once a day, 24 to 25.3 hours apart (the Preliminary Extended Forecast Discussion, the Day 3-8 Fire Weather Outlook, the Daily Space Weather Summary). At 24 hours they would leave the catalog each day until the next issue arrived.
+- A value under about 15 hours hides products that are issued twice a day, between issues.
 
 A cancelled warning is not marked as such: the cancellation is a newer bulletin of the same product, which replaces it in the catalog. A routine forecast can be missing from the catalog for a while if its replacement arrives after its end time.
 

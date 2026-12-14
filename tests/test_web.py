@@ -1483,9 +1483,12 @@ TEXT_EXPIRED_RE = re.compile(r'data-bulletin="([^"]+)" data-expired')
 
 
 @contextlib.contextmanager
-def seeded_text_client(tmp_path, tree, seed, now=EXPIRY_NOW):
-    """A client over an index holding only the ``seed`` rows: ``(product ID, issued, end, seq)``."""
-    settings = make_settings(tmp_path, tree.root, emwin_text_regions="TN")
+def seeded_text_client(tmp_path, tree, seed, now=EXPIRY_NOW, **overrides):
+    """A client over an index holding only the ``seed`` rows: ``(product ID, issued, end, seq)``.
+
+    ``overrides`` are settings, such as ``emwin_text_max_age_hours="24"`` (text, not a number).
+    """
+    settings = make_settings(tmp_path, tree.root, emwin_text_regions="TN", **overrides)
     conn = db.connect(settings.db_path)
     db.migrate(conn)
     for product_id, issued, end, seq in seed:
@@ -1503,14 +1506,20 @@ EXPIRY_SEED = [
     ("SPSMRXTN", "2026-12-10T09:01:04Z", "2026-12-10T12:00:00Z", "355190"),
     # Ends in six hours.
     ("ZFPMRXTN", "2026-12-13T09:00:00Z", "2026-12-13T18:00:00Z", "400001"),
-    # No end time, three days old.
-    ("AFDMRXTN", "2026-12-10T10:00:00Z", None, "400002"),
+    # No end time, six hours old: well under the age limit.
+    ("AFDMRXTN", "2026-12-13T06:00:00Z", None, "400002"),
     # Newest is expired, an older one still has a later end time, a third has none.
-    ("NPWMRXTN", "2026-12-12T10:00:00Z", "2026-12-12T11:00:00Z", "400005"),
-    ("NPWMRXTN", "2026-12-12T08:00:00Z", "2026-12-14T00:00:00Z", "400004"),
-    ("NPWMRXTN", "2026-12-12T06:00:00Z", None, "400003"),
-    # The only product under Reports & statements, expired like any other type.
+    ("NPWMRXTN", "2026-12-13T10:00:00Z", "2026-12-13T11:00:00Z", "400005"),
+    ("NPWMRXTN", "2026-12-13T08:00:00Z", "2026-12-14T00:00:00Z", "400004"),
+    # Six hours old on purpose. It must stay under the age limit whatever the default
+    # becomes, so that only its missing end time keeps it unmarked in the history.
+    ("NPWMRXTN", "2026-12-13T06:00:00Z", None, "400003"),
+    # No end time, three days old: past the age limit, marked in the history.
+    ("NPWMRXTN", "2026-12-10T06:00:00Z", None, "400008"),
+    # Reports & statements: one past its end time, like any other type, and one with no
+    # end time that is three days old. Neither is listed.
     ("PNSMRXTN", "2026-12-12T12:00:00Z", "2026-12-13T00:00:00Z", "400006"),
+    ("LSRMRXTN", "2026-12-10T10:00:00Z", None, "400007"),
 ]
 
 
@@ -1518,8 +1527,9 @@ def test_catalog_leaves_out_products_whose_newest_bulletin_is_expired(tmp_path, 
     with seeded_text_client(tmp_path, tree, EXPIRY_SEED) as c:
         r = c.get("/emwin/text/")
         assert r.status_code == 200
-        # The discussion has no end time; the forecast has not reached its own. The
-        # advisory is not brought back by its older bulletin.
+        # The discussion has no end time and is six hours old; the forecast has not reached
+        # its own. The advisory is not brought back by its older bulletin, and the storm
+        # report, with no end time, is past the age limit.
         assert TEXT_PRODUCT_RE.findall(r.text) == ["afdmrxtn", "zfpmrxtn"]
         assert TEXT_SUBJECT_RE.findall(r.text) == ["Forecasts"]
         assert "No bulletin is current" not in r.text
@@ -1529,11 +1539,201 @@ def test_catalog_leaves_out_products_whose_newest_bulletin_is_expired(tmp_path, 
         assert products[0]["newest"]["expires_time"] is None
 
 
-def test_bulletin_with_no_end_time_is_listed_at_any_age(tmp_path, tree):
+def test_bulletin_with_no_end_time_is_listed_at_any_age_with_the_limit_off(tmp_path, tree):
     seed = [("AFDMRXTN", "2026-11-03T12:00:00Z", None, "400002")]  # 40 days old
-    with seeded_text_client(tmp_path, tree, seed) as c:
+    write_bulletin(tree, dbseed.text_filename(*seed[0][:2], "400002"), bulletin("AFDMRX", "Dry."))
+    with seeded_text_client(tmp_path, tree, seed, emwin_text_max_age_hours="0") as c:
         assert TEXT_PRODUCT_RE.findall(c.get("/emwin/text/").text) == ["afdmrxtn"]
+        assert _text_product_keys(c) == ["afdmrxtn"]
         assert "data-expired" not in c.get("/emwin/text/afdmrxtn/").text
+        page = c.get("/emwin/text/afdmrxtn/20261103T120000Z-400002/")
+        assert page.status_code == 200 and "Dry." in page.text
+        assert "data-expired" not in page.text and "kept here as a record" not in page.text
+
+
+def _text_product_keys(c) -> list[str]:
+    return [p["key"] for p in c.get("/api/emwin/text/products").json()["products"]]
+
+
+def _listed(c) -> list[str]:
+    """Product keys on the catalog page, checked against the API list."""
+    keys = TEXT_PRODUCT_RE.findall(c.get("/emwin/text/").text)
+    assert sorted(keys) == sorted(_text_product_keys(c))
+    return keys
+
+
+def test_bulletin_with_no_end_time_expires_at_the_age_limit(tmp_path, tree):
+    seed = [("LSRMRXTN", "2026-12-11T14:08:00Z", None, "400001")]
+    with seeded_text_client(tmp_path, tree, seed, now="2026-12-13T02:07:00Z") as c:
+        assert _listed(c) == ["lsrmrxtn"]  # 35 h 59 min old
+        assert TEXT_EXPIRED_RE.findall(c.get("/emwin/text/lsrmrxtn/").text) == []
+        c.clock.now = at("2026-12-13T02:07:59Z")
+        assert _listed(c) == ["lsrmrxtn"]
+        c.clock.now = at("2026-12-13T02:08:00Z")  # exactly 36 hours: expired, nothing else changed
+        assert _listed(c) == []
+        assert "No bulletin is current" in c.get("/emwin/text/").text
+        c.clock.now = at("2026-12-14T02:00:00Z")
+        assert _listed(c) == []
+        # Still there, marked, and the API keeps the end time it states: none.
+        r = c.get("/emwin/text/lsrmrxtn/")
+        assert r.status_code == 200
+        assert TEXT_EXPIRED_RE.findall(r.text) == ["20261211T140800Z-400001"]
+        assert "Expired" in r.text
+        items = c.get("/api/emwin/text/products/lsrmrxtn").json()["items"]
+        assert [i["expires_time"] for i in items] == [None]
+
+
+def test_age_limit_leaves_bulletins_with_an_end_time_alone(tmp_path, tree):
+    seed = [
+        # 40 hours old, ends in six hours.
+        ("ZFPMRXTN", "2026-12-11T20:00:00Z", "2026-12-13T18:00:00Z", "400001"),
+        # Three hours old, ended an hour ago.
+        ("SPSMRXTN", "2026-12-13T09:00:00Z", "2026-12-13T11:00:00Z", "400002"),
+    ]
+    with seeded_text_client(tmp_path, tree, seed) as c:
+        assert _listed(c) == ["zfpmrxtn"]
+        assert TEXT_EXPIRED_RE.findall(c.get("/emwin/text/zfpmrxtn/").text) == []
+        assert len(TEXT_EXPIRED_RE.findall(c.get("/emwin/text/spsmrxtn/").text)) == 1
+
+
+@pytest.mark.parametrize(
+    ("hours", "listed"),
+    [
+        (None, ["fwdd38us"]),  # the 36-hour default keeps a once-a-day product between issues
+        ("24", []),
+        ("25", []),  # exactly at the limit
+        ("26", ["fwdd38us"]),
+        ("0", ["fwdd38us"]),
+    ],
+)
+def test_once_a_day_product_at_25_hours(tmp_path, tree, hours, listed):
+    seed = [("FWDD38US", "2026-12-12T11:00:00Z", None, "400001")]  # 25 hours before EXPIRY_NOW
+    overrides = {} if hours is None else {"emwin_text_max_age_hours": hours}
+    with seeded_text_client(tmp_path, tree, seed, **overrides) as c:
+        assert _listed(c) == listed
+
+
+def test_aged_out_newest_is_not_replaced_by_an_older_bulletin_still_in_effect(tmp_path, tree):
+    seed = [
+        ("NPWMRXTN", "2026-12-11T20:00:00Z", None, "400002"),  # newest: 40 hours old, no end
+        ("NPWMRXTN", "2026-12-11T18:00:00Z", "2026-12-14T00:00:00Z", "400001"),
+    ]
+    with seeded_text_client(tmp_path, tree, seed) as c:
+        assert _listed(c) == []
+        assert TEXT_EXPIRED_RE.findall(c.get("/emwin/text/npwmrxtn/").text) == [
+            "20261211T200000Z-400002"
+        ]
+
+
+def test_aged_out_national_product_keeps_its_history_and_api(tmp_path, tree):
+    seed = [("TIBSPNUS", "2026-12-11T00:00:00Z", None, "400001")]  # 60 hours old
+    with seeded_text_client(tmp_path, tree, seed) as c:
+        assert _listed(c) == []
+        assert c.get("/emwin/text/tibspnus/").status_code == 200
+        r = c.get("/api/emwin/text/products/tibspnus")
+        assert r.status_code == 200
+        assert [i["expires_time"] for i in r.json()["items"]] == [None]
+
+
+def test_unvalidated_max_age_falls_back_to_36_hours(tmp_path, tree):
+    """``create_app`` without ``validate_settings``: a malformed value means the default."""
+    seed = [("LSRMRXTN", "2026-12-11T14:08:00Z", None, "400001")]
+    write_bulletin(tree, dbseed.text_filename(*seed[0][:2], "400001"), bulletin("LSRMRX", "Hail."))
+    with seeded_text_client(
+        tmp_path, tree, seed, now="2026-12-13T02:07:59Z", emwin_text_max_age_hours="36h"
+    ) as c:
+        assert _listed(c) == ["lsrmrxtn"]
+        assert "or is 36 hours old when it states none" in c.get("/emwin/text/").text
+        c.clock.now = at("2026-12-13T02:08:00Z")
+        assert c.get("/emwin/text/").status_code == 200
+        assert _listed(c) == []
+        assert c.get("/emwin/text/lsrmrxtn/").status_code == 200
+        page = c.get("/emwin/text/lsrmrxtn/20261211T140800Z-400001/")
+        assert page.status_code == 200
+        assert "states no end time and is more than 36 hours old" in page.text
+
+
+def test_unusable_end_time_gets_the_age_limit(text_settings, tree):
+    """Through ingest: ``-322500-`` is no end time, so only the age limit expires the bulletin."""
+    write_bulletin(
+        tree,
+        text_name("SPSINDIN", "600001"),  # KWIN time 2026-12-11T11:14:53Z
+        bulletin("WWUS83 KIND 111114", "SPSIND", "", "INZ047-322500-", "Marion-", "Gusty."),
+    )
+    ingest(text_settings)
+    conn = db.connect(text_settings.db_path)
+    row = conn.execute(
+        "SELECT status, prefixes, expires_time FROM emwin_text WHERE key = 'spsindin'"
+    ).fetchone()
+    conn.close()
+    assert (row["status"], row["prefixes"], row["expires_time"]) == ("ready", "IN", None)
+    clock = MovableClock("2026-12-12T23:14:52Z")  # one second short of 36 hours
+    with TestClient(create_app(text_settings, status_client=FakeStatus(), clock=clock)) as c:
+        assert "spsindin" in TEXT_PRODUCT_RE.findall(c.get("/emwin/text/").text)
+        clock.now = at("2026-12-13T03:14:53Z")  # 40 hours
+        assert "spsindin" not in TEXT_PRODUCT_RE.findall(c.get("/emwin/text/").text)
+        assert "spsindin" not in _text_product_keys(c)
+        r = c.get("/emwin/text/spsindin/")
+        assert r.status_code == 200 and len(TEXT_EXPIRED_RE.findall(r.text)) == 1
+
+
+@pytest.mark.parametrize(
+    ("hours", "now", "label"),
+    [
+        (None, "2026-12-14T12:00:00Z", "36 hours"),  # three days old
+        ("2", "2026-12-11T14:00:00Z", "2 hours"),
+        ("1", "2026-12-11T13:00:00Z", "1 hour"),
+        ("8760", "2027-12-12T00:00:00Z", "8760 hours"),
+    ],
+)
+def test_aged_out_bulletin_page_names_the_limit(tmp_path, tree, hours, now, label):
+    add_text_bulletins(tree)
+    overrides = {} if hours is None else {"emwin_text_max_age_hours": hours}
+    settings = make_settings(tmp_path, tree.root, emwin_text_regions="IN", **overrides)
+    ingest(settings)
+    app = create_app(settings, status_client=FakeStatus(), clock=lambda: at(now))
+    with TestClient(app) as c:
+        newest = c.get("/api/emwin/text/products/lsrindin").json()["items"][0]
+        assert newest["expires_time"] is None
+        r = c.get(newest["page_url"])
+        assert r.status_code == 200
+        assert (
+            '<p class="expired-notice" data-expired>This bulletin states no end time and is '
+            f"more than {label} old. It is kept here as a record.</p>"
+        ) in r.text
+        assert r.text.count("data-expired") == 1
+        assert "This bulletin has expired" not in r.text
+        assert "end-time" not in r.text
+        assert "LSRIND" in r.text and " damage " in r.text  # the full text
+        assert c.get(newest["original_url"]).status_code == 200
+
+
+def test_bulletin_with_no_end_time_shows_no_notice_under_the_limit(text_settings):
+    ingest(text_settings)
+    six_hours_on = lambda: at("2026-12-11T17:14:53Z")  # noqa: E731
+    with TestClient(create_app(text_settings, status_client=FakeStatus(), clock=six_hours_on)) as c:
+        newest = c.get("/api/emwin/text/products/afdindin").json()["items"][0]
+        r = c.get(newest["page_url"])
+        assert r.status_code == 200
+        assert "data-expired" not in r.text and "kept here as a record" not in r.text
+        assert "end-time" not in r.text
+
+
+@pytest.mark.parametrize(
+    ("hours", "clause"),
+    [
+        (None, ", or is 36 hours old when it states none; its history is kept."),
+        ("1", ", or is 1 hour old when it states none; its history is kept."),
+        ("0", "passed the end time it states; its history is kept."),
+    ],
+)
+def test_catalog_introduction_names_the_age_limit(tmp_path, tree, hours, clause):
+    overrides = {} if hours is None else {"emwin_text_max_age_hours": hours}
+    with seeded_text_client(tmp_path, tree, EXPIRY_SEED, **overrides) as c:
+        text = c.get("/emwin/text/").text
+        assert "once that bulletin has passed the end time it states" in text
+        assert clause in text
+        assert ("when it states none" in text) is (hours != "0")
 
 
 def test_catalog_says_when_every_product_is_expired(tmp_path, tree):
@@ -1541,7 +1741,7 @@ def test_catalog_says_when_every_product_is_expired(tmp_path, tree):
         r = c.get("/emwin/text/")
         assert r.status_code == 200
         assert TEXT_PRODUCT_RE.findall(r.text) == []
-        assert "No bulletin is current" in r.text
+        assert "No bulletin is current: the newest bulletin of every product has expired." in r.text
         assert "No text bulletins have been ingested yet" not in r.text
         assert c.get("/api/emwin/text/products").json() == {"products": []}
 
@@ -1574,34 +1774,41 @@ def test_expired_product_keeps_its_history_and_api(tmp_path, tree):
 def test_history_marks_only_bulletins_past_their_end_time(tmp_path, tree):
     with seeded_text_client(tmp_path, tree, EXPIRY_SEED) as c:
         r = c.get("/emwin/text/npwmrxtn/")
-        assert len(TEXT_BULLETIN_RE.findall(r.text)) == 3
-        assert TEXT_EXPIRED_RE.findall(r.text) == ["20261212T100000Z-400005"]
+        assert len(TEXT_BULLETIN_RE.findall(r.text)) == 4
+        # One past its end time, and one with no end time that is past the age limit.
+        assert TEXT_EXPIRED_RE.findall(r.text) == [
+            "20261213T100000Z-400005",
+            "20261210T060000Z-400008",
+        ]
         items = c.get("/api/emwin/text/products/npwmrxtn").json()["items"]
         assert [i["expires_time"] for i in items] == [
-            "2026-12-12T11:00:00Z",
+            "2026-12-13T11:00:00Z",
             "2026-12-14T00:00:00Z",
+            None,
             None,
         ]
         assert "Expired" not in c.get("/emwin/text/afdmrxtn/").text
 
 
 @pytest.mark.parametrize(
-    ("now", "key", "end_text", "expired"),
+    ("now", "key", "end_text", "notice"),
     [
-        ("2026-12-15T00:00:00Z", "zfpindin", "expired", True),
-        ("2026-12-11T22:00:00Z", "zfpindin", "expires", False),
-        ("2026-12-15T00:00:00Z", "afdindin", None, False),
+        ("2026-12-15T00:00:00Z", "zfpindin", "expired", "ended"),
+        ("2026-12-11T22:00:00Z", "zfpindin", "expires", None),
+        # No end time, 85 hours old: expired by its age, with a notice of its own.
+        ("2026-12-15T00:00:00Z", "afdindin", None, "aged"),
     ],
 )
-def test_bulletin_page_shows_the_end_time(text_settings, now, key, end_text, expired):
+def test_bulletin_page_shows_the_end_time(text_settings, now, key, end_text, notice):
     ingest(text_settings)
     app = create_app(text_settings, status_client=FakeStatus(), clock=lambda: at(now))
     with TestClient(app) as c:
         newest = c.get(f"/api/emwin/text/products/{key}").json()["items"][0]
         r = c.get(newest["page_url"])
         assert r.status_code == 200
-        assert ("data-expired" in r.text) is expired
-        assert ("This bulletin has expired" in r.text) is expired
+        assert ("data-expired" in r.text) is (notice is not None)
+        assert ("This bulletin has expired" in r.text) is (notice == "ended")
+        assert ("states no end time and is more than 36 hours old" in r.text) is (notice == "aged")
         if end_text:
             assert 'datetime="2026-12-12T04:00:00Z">2026-12-12 04:00:00 UTC' in r.text
             assert f'<span class="end-time">{end_text} ' in r.text

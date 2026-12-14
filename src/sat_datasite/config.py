@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 import os
 import re
+from datetime import timedelta
 from functools import lru_cache
 from pathlib import Path
 from typing import Literal
@@ -16,6 +17,31 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 MAX_RETENTION_DAYS = 36500
 TEXT_REGION_RE = re.compile(r"[A-Z]{2}")
 TEXT_OFFICE_RE = re.compile(r"[A-Z]{3}")
+# A whole number of hours in ASCII digits. Stricter than int(), which also takes +5, 1_000
+# and digits of other scripts.
+TEXT_MAX_AGE_RE = re.compile(r"[0-9]+")
+DEFAULT_TEXT_MAX_AGE_HOURS = "36"
+MIN_TEXT_MAX_AGE_HOURS = 1
+# One year: keeps the date subtraction in range.
+MAX_TEXT_MAX_AGE_HOURS = 8760
+
+
+def parse_text_max_age_hours(text: str) -> int:
+    """The maximum age setting as whole hours; 0 means the limit is off. ValueError says why not."""
+    value = text.strip()
+    # Both failures get the whole rule: the form and the range.
+    accepted = (
+        "write a whole number of hours, such as 36: 0 for no limit, or from "
+        f"{MIN_TEXT_MAX_AGE_HOURS} to {MAX_TEXT_MAX_AGE_HOURS}"
+    )
+    if not TEXT_MAX_AGE_RE.fullmatch(value):
+        raise ValueError(f"{text!r} is not a whole number of hours; {accepted}")
+    digits = value.lstrip("0") or "0"
+    # Checked on the length first: int() refuses a string of several thousand digits.
+    if len(digits) > len(str(MAX_TEXT_MAX_AGE_HOURS)) or int(digits) > MAX_TEXT_MAX_AGE_HOURS:
+        raise ValueError(f"{digits[:12]} hours is out of range; {accepted}")
+    hours = int(digits)
+    return hours
 
 
 class ConfigError(Exception):
@@ -55,6 +81,10 @@ class Settings(BaseSettings):
     # One NWS forecast office (three letters, such as MRX) whose products lead their section
     # of the text catalog and are highlighted. Read by web only; never changes visibility.
     emwin_text_local_office: str | None = None
+    # Whole hours after which a text bulletin that states no end time counts as expired; 0
+    # is no limit. Read by web only, and kept as text so that a malformed value cannot stop ingest:
+    # ``validate_settings`` checks it for the web role.
+    emwin_text_max_age_hours: str = DEFAULT_TEXT_MAX_AGE_HOURS
 
     @field_validator("ingest_workers", "thumb_size", "display_size", "health_stale_passes")
     @classmethod
@@ -77,6 +107,14 @@ class Settings(BaseSettings):
         """``SATDS_EMWIN_TEXT_NATIONAL=`` in an env file means the default, on."""
         if isinstance(v, str) and not v.strip():
             return True
+        return v
+
+    @field_validator("emwin_text_max_age_hours", mode="before")
+    @classmethod
+    def _empty_is_default_max_age(cls, v):
+        """``SATDS_EMWIN_TEXT_MAX_AGE_HOURS=`` in an env file means the default."""
+        if isinstance(v, str) and not v.strip():
+            return DEFAULT_TEXT_MAX_AGE_HOURS
         return v
 
     @field_validator("delete_guard_fraction")
@@ -121,6 +159,19 @@ class Settings(BaseSettings):
         if len(code) == 4 and code.startswith("K") and code.isascii() and code.isalpha():
             code = code[1:]
         return code or None
+
+    @property
+    def emwin_text_max_age(self) -> timedelta | None:
+        """The maximum age of a text bulletin with no end time; None when the limit is off.
+
+        Never raises: a value ``validate_settings`` would reject for web gives the default,
+        so an app built without validation still works.
+        """
+        try:
+            hours = parse_text_max_age_hours(self.emwin_text_max_age_hours)
+        except ValueError:
+            hours = int(DEFAULT_TEXT_MAX_AGE_HOURS)
+        return timedelta(hours=hours) if hours else None
 
     def stale_minutes(self, satellite: str, sector: str) -> float:
         """Staleness threshold for a satellite/sector pair."""
@@ -192,6 +243,12 @@ def validate_settings(settings: Settings, role: Literal["web", "ingest"]) -> Non
             "office; use the three-letter code shown in the Office column of /emwin/text/, "
             "such as MRX"
         )
+    if role == "web":
+        # Inside the role test: the parse raises, and ingest never reads this setting.
+        try:
+            parse_text_max_age_hours(settings.emwin_text_max_age_hours)
+        except ValueError as exc:
+            raise ConfigError(f"SATDS_EMWIN_TEXT_MAX_AGE_HOURS: {exc}") from None
     if not _writable_dir(settings.cache_dir):
         raise ConfigError(f"SATDS_CACHE_DIR: cache directory {settings.cache_dir} is not writable")
     if not _writable_dir(settings.db_path.parent):

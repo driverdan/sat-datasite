@@ -8,7 +8,7 @@ import sqlite3
 import time
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from datetime import date as date_cls
 from pathlib import Path
 
@@ -70,6 +70,12 @@ def humanize_age(seconds: float | None) -> str:
     if hours < 48:
         return f"{hours:.1f} h ago"
     return f"{hours / 24:.1f} d ago"
+
+
+def hours_label(age: timedelta) -> str:
+    """A whole number of hours in words: "36 hours", "1 hour"."""
+    hours = age // timedelta(hours=1)
+    return f"{hours} {'hour' if hours == 1 else 'hours'}"
 
 
 def utc_label(iso: str) -> str:
@@ -318,16 +324,31 @@ def create_app(
 
     local_office = settings.emwin_text_local_office_code
 
-    def text_past_end(row) -> bool:
-        """Whether a bulletin has passed the end time it states ("Expired" on the pages).
+    # None when the limit is off. Read once: a change takes effect when web restarts.
+    text_max_age = settings.emwin_text_max_age
+    text_max_age_label = hours_label(text_max_age) if text_max_age is not None else None
 
-        Decided here, per request, from the clock: nothing is stored, so a bulletin drops
-        off the catalog when its end time passes, with no ingest pass in between. One with
-        no end time never does. This is presentation only: the row stays ``ready``, and its
-        page, original and place in the history are unchanged.
+    def text_past_end(row) -> tuple[bool, bool]:
+        """Whether a bulletin is expired ("Expired" on the pages), and whether by age alone.
+
+        One with an end time is expired once that time is not later than the clock. One
+        with none is expired once it reaches the configured maximum age, counted from its
+        own time, and never when that limit is off. The second value is true only in that
+        case; the limit never applies to a bulletin that has an end time, however old.
+
+        Decided here, per request, from one reading of the clock: nothing is stored, so a
+        bulletin drops off the catalog when the time comes, with no ingest pass in
+        between. This is presentation only: the row stays ``ready``, and its page,
+        original and place in the history are unchanged.
         """
+        now = datetime.fromtimestamp(clock(), UTC)
         end = row["expires_time"]
-        return end is not None and end <= format_iso(datetime.fromtimestamp(clock(), UTC))
+        if end is not None:
+            return end <= format_iso(now), False
+        if text_max_age is None:
+            return False, False
+        aged_out = row["issued_time"] <= format_iso(now - text_max_age)
+        return aged_out, aged_out
 
     def text_entry(row) -> dict | None:
         """A bulletin row plus its catalog name and subject, looked up now (never stored).
@@ -338,12 +359,15 @@ def create_app(
         product = emwin_text_product(row["product_id"])
         if product is None:
             return None
+        past_end, aged_out = text_past_end(row)
         return {
             **dict(row),
             "name": product.name,
             "subject": product.subject,
             "bulletin_id": urls.text_id(row),
-            "past_end": text_past_end(row),
+            "past_end": past_end,
+            # Expired by age alone: the bulletin page words its notice differently.
+            "aged_out": aged_out,
             # A national product's "office" is a product designator (DY1), never an office.
             "local": not product.national and row["office"] == local_office,
         }
@@ -353,8 +377,9 @@ def create_app(
     ) -> tuple[list[tuple[str, list[dict]]], bool]:
         """Newest bulletin of every listed product, by subject, then by name within one.
 
-        A product is listed unless its newest visible bulletin is past its end time. An
-        older bulletin with a later end time does not bring it back: showing that one would
+        A product is listed unless its newest visible bulletin is expired: past the end
+        time it states, or with none and at the maximum age (``text_past_end``). An older
+        bulletin with a later end time does not bring it back: showing that one would
         resurrect a warning once its cancellation notice had lapsed.
 
         Also returns whether products were left out for that reason, for the empty message.
@@ -801,6 +826,7 @@ def create_app(
                 "regions": sorted(settings.emwin_text_region_set),
                 "national": settings.emwin_text_national,
                 "local_office": local_office,
+                "max_age": text_max_age_label,
                 **(await status_context(conn)),
             },
         )
@@ -854,6 +880,7 @@ def create_app(
                 "body": body,
                 "older": text_entry(older) if older else None,
                 "newer": text_entry(newer) if newer else None,
+                "max_age": text_max_age_label,
                 **(await status_context(conn)),
             },
         )

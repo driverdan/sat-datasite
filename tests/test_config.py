@@ -1,3 +1,4 @@
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
@@ -220,3 +221,106 @@ def test_web_command_exits_on_a_malformed_local_office(tmp_path, monkeypatch, ca
         get_settings.cache_clear()
     err = capsys.readouterr().err
     assert "configuration error: SATDS_EMWIN_TEXT_LOCAL_OFFICE" in err and "Knoxville" in err
+
+
+# ---------------------------------------------------------------- text maximum age setting
+
+
+def test_text_max_age_default(monkeypatch):
+    assert Settings().emwin_text_max_age == timedelta(hours=36)
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_MAX_AGE_HOURS", "")
+    assert Settings().emwin_text_max_age == timedelta(hours=36)
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_MAX_AGE_HOURS", "  ")
+    assert Settings().emwin_text_max_age == timedelta(hours=36)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (" 24 ", timedelta(hours=24)),
+        ("00024", timedelta(hours=24)),
+        ("1", timedelta(hours=1)),
+        ("0", None),  # the limit is off
+        ("000", None),
+    ],
+)
+def test_text_max_age_parsed(monkeypatch, value, expected):
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_MAX_AGE_HOURS", value)
+    assert Settings().emwin_text_max_age == expected
+
+
+def test_malformed_text_max_age_reads_as_the_default(monkeypatch):
+    """Building ``Settings`` and reading the property never raise: ingest shares the env."""
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_MAX_AGE_HOURS", "36h")
+    assert Settings().emwin_text_max_age == timedelta(hours=36)
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_MAX_AGE_HOURS", "10000")
+    assert Settings().emwin_text_max_age == timedelta(hours=36)
+
+
+def _max_age_settings(tmp_path, value):
+    s = _settings(tmp_path, emwin_text_max_age_hours=value)
+    (s.data_dir / "IMAGES").mkdir(exist_ok=True)
+    return s
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "a day",
+        "36h",
+        "-1",
+        "+5",
+        "1e2",
+        "1_000",
+        "nan",
+        "inf",
+        "0.01",
+        "1.5",
+        "36.0",
+        "0.0",
+        "8761",
+        "9" * 5000,
+        "10000",
+        "-0",
+        "٣٦",
+        "1.",
+    ],
+)
+def test_bad_text_max_age_stops_web_only(tmp_path, value):
+    s = _max_age_settings(tmp_path, value)
+    with pytest.raises(ConfigError, match=r"^SATDS_EMWIN_TEXT_MAX_AGE_HOURS: .*hours.*36"):
+        validate_settings(s, role="web")
+    validate_settings(s, role="ingest")  # ingest never reads the setting
+
+
+def test_text_max_age_error_states_the_range(tmp_path):
+    with pytest.raises(
+        ConfigError, match=r"10000 hours is out of range.*0 for no limit.*from 1 to 8760"
+    ):
+        validate_settings(_max_age_settings(tmp_path, "10000"), role="web")
+
+
+@pytest.mark.parametrize("value", ["0", "1", " 24 ", "8760"])
+def test_well_formed_text_max_age_passes(tmp_path, value):
+    validate_settings(_max_age_settings(tmp_path, value), role="web")
+
+
+def test_web_command_exits_on_a_malformed_text_max_age(tmp_path, monkeypatch, capsys):
+    import uvicorn
+
+    from sat_datasite import cli
+    from sat_datasite.config import get_settings
+
+    (tmp_path / "data").mkdir()
+    monkeypatch.setenv("SATDS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SATDS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("SATDS_DB_PATH", str(tmp_path / "cache" / "i.db"))
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_MAX_AGE_HOURS", "36h")
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: pytest.fail("web started"))
+    get_settings.cache_clear()
+    try:
+        assert cli.main(["web"]) == 2
+    finally:
+        get_settings.cache_clear()
+    err = capsys.readouterr().err
+    assert "configuration error: SATDS_EMWIN_TEXT_MAX_AGE_HOURS" in err and "36h" in err
