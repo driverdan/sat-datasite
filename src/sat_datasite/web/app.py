@@ -314,6 +314,8 @@ def create_app(
 
     # ------------------------------------------------------------ EMWIN text data
 
+    local_office = settings.emwin_text_local_office_code
+
     def text_entry(row) -> dict | None:
         """A bulletin row plus its catalog name and subject, looked up now (never stored).
 
@@ -328,15 +330,25 @@ def create_app(
             "name": product.name,
             "subject": product.subject,
             "bulletin_id": urls.text_id(row),
+            # A national product's "office" is a product designator (DY1), never an office.
+            "local": not product.national and row["office"] == local_office,
         }
 
-    def text_catalog(conn) -> list[tuple[str, list[dict]]]:
-        """Newest bulletin of every visible product, by subject, then by name within one."""
+    def text_catalog(conn, *, local_first: bool = False) -> list[tuple[str, list[dict]]]:
+        """Newest bulletin of every visible product, by subject, then by name within one.
+
+        ``local_first`` puts the local office's products at the head of each subject. Only
+        the catalog page asks for it: the API list keeps one order whatever the setting.
+        """
         rows = db.text_product_index(conn) if conn is not None else []
         entries = [e for e in map(text_entry, rows) if e is not None]
         order = {subj: i for i, subj in enumerate(EMWIN_TEXT_SUBJECTS)}
         groups: dict[str, list[dict]] = {}
-        for e in sorted(entries, key=lambda e: (e["name"].lower(), e["key"])):
+
+        def sort_key(e: dict):
+            return (local_first and not e["local"], e["name"].lower(), e["key"])
+
+        for e in sorted(entries, key=sort_key):
             groups.setdefault(e["subject"], []).append(e)
         return sorted(groups.items(), key=lambda g: order.get(g[0], len(order)))
 
@@ -387,6 +399,7 @@ def create_app(
             "type": e["type"],
             "office": e["office"],
             "subject": e["subject"],
+            "local": e["local"],
             "history_url": urls.emwin_text_product_url(e),
         }
 
@@ -754,10 +767,13 @@ def create_app(
             {
                 # Off here but not yet in ingest (it applies settings at its next start):
                 # the page says "not enabled" and lists nothing.
-                "groups": text_catalog(conn) if settings.emwin_text_enabled else [],
+                "groups": (
+                    text_catalog(conn, local_first=True) if settings.emwin_text_enabled else []
+                ),
                 "enabled": settings.emwin_text_enabled,
                 "regions": sorted(settings.emwin_text_region_set),
                 "national": settings.emwin_text_national,
+                "local_office": local_office,
                 **(await status_context(conn)),
             },
         )

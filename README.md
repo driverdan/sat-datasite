@@ -31,6 +31,7 @@ All settings are environment variables with the `SATDS_` prefix.
 | `SATDS_RETENTION_DAYS` | `unset` | Days of SatDump output to keep, from 1 to 36500. When unset or empty, nothing is ever deleted. See [Retention](#retention). |
 | `SATDS_EMWIN_TEXT_REGIONS` | `unset` | Regions whose EMWIN text bulletins are shown: two-letter codes, comma separated, such as `GA,TN,AM`. US states and marine areas. When unset or empty, no regional bulletin is shown. See [EMWIN text bulletins](#emwin-text-bulletins). |
 | `SATDS_EMWIN_TEXT_NATIONAL` | `True` | Show national text products (convective and fire weather outlooks, national forecast discussions, space weather, tsunami messages, high seas forecasts). With this off and no regions set, `EMWIN/Text/` is not indexed at all. |
+| `SATDS_EMWIN_TEXT_LOCAL_OFFICE` | `unset` | Your NWS forecast office, as its three-letter code (`MRX`; `KMRX` also works). Its products are listed first in each section of the text catalog and highlighted. It never changes which bulletins are shown. See [EMWIN text bulletins](#emwin-text-bulletins). |
 | `SATDS_HEALTH_STALE_PASSES` | `8` | Ingest is unhealthy if no pass has completed within this many poll intervals. |
 | `SATDS_STALE_MINUTES_FULL_DISK` | `90` | A Full Disk feed is stale after this many minutes without a new file. |
 | `SATDS_STALE_MINUTES_MESOSCALE` | `45` | A Mesoscale feed is stale after this many minutes without a new file. |
@@ -76,7 +77,7 @@ EMWIN text bulletins are under `/emwin/text/`. Their `{key}` is the 8-character 
 | `GET /api/emwin/products` | JSON: EMWIN products with subject, display name and newest image. |
 | `GET /api/emwin/products/{key}` | JSON: one EMWIN product's images, paginated. Same query parameters as its history page. |
 | `GET /api/emwin/products/{key}/loop` | JSON: loop frames of one EMWIN product, in the same shape. Query: `frames=1..48`, `end={id}`. |
-| `GET /api/emwin/text/products` | JSON: text products with subject, display name, type, office and newest bulletin. |
+| `GET /api/emwin/text/products` | JSON: text products with subject, display name, type, office, `local` (true for a product of the local office) and newest bulletin. |
 | `GET /api/emwin/text/products/{key}` | JSON: one text product's bulletins, paginated. Same query parameters as its history page. |
 | `GET /api/status` | JSON: receiver lock state, SNR, BER, and last-received time and stale flag per satellite/sector. |
 | `GET /partials/overview`, `GET /partials/status` | HTML fragments used for auto-refresh. |
@@ -174,6 +175,16 @@ A region is the two-letter prefix of a zone code. A bulletin is shown when:
 `US` is not a region: national products have their own switch, `SATDS_EMWIN_TEXT_NATIONAL`. A code that is not a known state or marine area is accepted, and ingest logs a warning in case it is a typo.
 
 Every bulletin of a shown type is read once when it arrives, whatever the regions are, and the zone prefixes found are kept in the index. So changing either setting and restarting ingest shows or hides the bulletins already received; nothing is read again. Bulletins are served straight from SatDump's files and expire with [retention](#retention).
+
+**Local office.** Set `SATDS_EMWIN_TEXT_LOCAL_OFFICE` to your forecast office's three-letter code, as shown in the catalog's Office column, and restart web:
+
+```sh
+SATDS_EMWIN_TEXT_LOCAL_OFFICE=MRX
+```
+
+That office's products are then listed first in each section of `/emwin/text/`, with a coloured edge and office code, and carry `"local": true` in the JSON API (the product list and each product's own endpoint). The order of the JSON list does not change. National products are never local.
+
+The local office never widens the regions. A bulletin from your office that names only zones outside `SATDS_EMWIN_TEXT_REGIONS` stays hidden; add that state to the regions to see it. Only web reads this setting: a malformed value stops web at startup with a message, and ingest runs on regardless.
 
 A warning's page shows the bulletin as issued. Nothing marks a warning that has since expired or been cancelled, so check the issue time.
 

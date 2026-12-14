@@ -37,7 +37,7 @@ openspec validate <change> --strict       # validate planning artifacts
 | `src/sat_datasite/derivatives.py` | Runs in worker processes: decode, colorize derived products, resize, atomic WebP write (lossless display for palette sources). No DB access. |
 | `src/sat_datasite/db.py` | Connection helper, append-only `MIGRATIONS`, and all read queries. |
 | `src/sat_datasite/status.py` | SatDump `/api` client (2 s timeout, 5 s cache) and per-sector freshness. |
-| `src/sat_datasite/web/` | FastAPI app factory `create_app(settings, status_client=, clock=)`, `urls.py` URL builders, Jinja templates, vendored `htmx.min.js` (2.0.4) and L2 color tables (`static/lut/`). Text bulletin pages (`/emwin/text/…`) render the source file in a `<pre>`, autoescaped. |
+| `src/sat_datasite/web/` | FastAPI app factory `create_app(settings, status_client=, clock=)`, `urls.py` URL builders, Jinja templates, vendored `htmx.min.js` (2.0.4) and L2 color tables (`static/lut/`). Text bulletin pages (`/emwin/text/…`) render the source file in a `<pre>`, autoescaped. `text_catalog(conn, local_first=True)` is for the catalog page only: the API list keeps one order whatever the local office is. |
 | `src/sat_datasite/web/static/loop.js` | The loop player, plain JS with no build step. It reads the frames the server embeds in `#loop-data`, stacks the decoded `<img>` elements and toggles which is shown: swapping one `<img>`'s `src` drops frames on 2048² images. Loop pages (`…/{key}/loop/`) **must be registered before** the `{ts}` and `{image_id}` page routes, which would otherwise take `loop` as a time or ID and 404. No automated JS tests; check the player in Firefox. |
 | `.pre-commit-config.yaml` | Commit hooks, one entry per tool. Ruff runs from the project environment (`uv run --frozen`), so `uv.lock` is its only version pin. |
 | `tests/conftest.py` | `build_tree()` builds a fake SatDump tree with every edge case (see below), plus `make_settings()`. |
@@ -64,6 +64,9 @@ openspec validate <change> --strict       # validate planning artifacts
   - EMWIN rows are guarded per directory (`emwin_images.dir_relpath`: each `EMWIN/<folder>`, and `IMAGES` for LRIT charts). Both the listing check and the bulk-removal fraction apply to each directory on its own, separately from imagery. An empty-but-listed `IMAGES/` is caught only by that fraction.
   - Text rows are one more unit, `EMWIN/Text`. When text indexing is off the folder isn't walked and the unit is skipped silently: no removals and no warning.
   - **One exception:** at start, `refresh_text_visibility` deletes text rows whose *name* is no longer wanted (a type taken out of the catalog). That depends on code, not on a listing, so the guard doesn't apply.
+- **The local office is presentation only.** `SATDS_EMWIN_TEXT_LOCAL_OFFICE` reorders and highlights rows of the text catalog and sets `local` in the text API. It never decides visibility, and ingest never reads it.
+  - Only the web role validates it, so a typo can't stop ingest. Both processes share one `.env`.
+  - A national product is never local: its "office" is a product designator (`DY1`), not a forecast office.
 - **Link static assets only through `urls.static_url()`** (`/static/{name}?v={content hash}`). A bare `/static/...` URL lets browsers keep the old file after a deploy.
 - **Serve files only via DB-stored relpaths and a `realpath` containment check**, as the `/img/` route does. Never build a filesystem path from URL text.
 

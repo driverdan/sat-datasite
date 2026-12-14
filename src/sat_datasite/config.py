@@ -15,6 +15,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # About a century: anything larger is a mistake, and far larger values overflow date maths.
 MAX_RETENTION_DAYS = 36500
 TEXT_REGION_RE = re.compile(r"[A-Z]{2}")
+TEXT_OFFICE_RE = re.compile(r"[A-Z]{3}")
 
 
 class ConfigError(Exception):
@@ -51,6 +52,9 @@ class Settings(BaseSettings):
     # prefixes, comma separated: US states and marine areas. National products are separate.
     emwin_text_regions: str | None = None
     emwin_text_national: bool = True
+    # One NWS forecast office (three letters, such as MRX) whose products lead their section
+    # of the text catalog and are highlighted. Read by web only; never changes visibility.
+    emwin_text_local_office: str | None = None
 
     @field_validator("ingest_workers", "thumb_size", "display_size", "health_stale_passes")
     @classmethod
@@ -59,7 +63,7 @@ class Settings(BaseSettings):
             raise ValueError("must be >= 1")
         return v
 
-    @field_validator("retention_days", mode="before")
+    @field_validator("retention_days", "emwin_text_local_office", mode="before")
     @classmethod
     def _empty_is_unset(cls, v):
         """``SATDS_RETENTION_DAYS=`` in an env file means off, like leaving it out."""
@@ -104,6 +108,19 @@ class Settings(BaseSettings):
     def emwin_text_enabled(self) -> bool:
         """False only with no region and national products off: ``EMWIN/Text/`` is then left alone."""
         return bool(self.emwin_text_region_set) or self.emwin_text_national
+
+    @property
+    def emwin_text_local_office_code(self) -> str | None:
+        """The local office as written, upper-cased, with the ``K`` of ``KMRX`` dropped.
+
+        Not checked here: ``validate_settings`` rejects a malformed code for web. Other
+        four-letter identifiers are left whole, since they do not map by dropping a letter
+        (``TJSJ`` is office ``SJU``).
+        """
+        code = (self.emwin_text_local_office or "").strip().upper()
+        if len(code) == 4 and code.startswith("K") and code.isascii() and code.isalpha():
+            code = code[1:]
+        return code or None
 
     def stale_minutes(self, satellite: str, sector: str) -> float:
         """Staleness threshold for a satellite/sector pair."""
@@ -163,6 +180,18 @@ def validate_settings(settings: Settings, role: Literal["web", "ingest"]) -> Non
                 "SATDS_EMWIN_TEXT_REGIONS: US is not a region; national products are switched "
                 "with SATDS_EMWIN_TEXT_NATIONAL"
             )
+    office = settings.emwin_text_local_office_code
+    # Web only: ingest never reads this setting, so a typo must not stop it.
+    # The raw value must be ASCII too: upper-casing turns the ligature in "ﬁx" into "FIX".
+    office_ok = office is None or (
+        (settings.emwin_text_local_office or "").isascii() and TEXT_OFFICE_RE.fullmatch(office)
+    )
+    if role == "web" and not office_ok:
+        raise ConfigError(
+            f"SATDS_EMWIN_TEXT_LOCAL_OFFICE: {settings.emwin_text_local_office!r} is not an "
+            "office; use the three-letter code shown in the Office column of /emwin/text/, "
+            "such as MRX"
+        )
     if not _writable_dir(settings.cache_dir):
         raise ConfigError(f"SATDS_CACHE_DIR: cache directory {settings.cache_dir} is not writable")
     if not _writable_dir(settings.db_path.parent):

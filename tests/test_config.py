@@ -160,3 +160,63 @@ def test_us_is_not_a_text_region(tmp_path):
 def test_well_formed_text_regions_pass(tmp_path):
     validate_settings(_text_settings(tmp_path, "IN,OH,LM,,"), role="ingest")
     validate_settings(_text_settings(tmp_path, "IN,IM"), role="ingest")  # a typo only warns
+
+
+# ---------------------------------------------------------------- local office setting
+
+
+def test_local_office_default(monkeypatch):
+    assert Settings().emwin_text_local_office_code is None
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_LOCAL_OFFICE", "")
+    assert Settings().emwin_text_local_office_code is None
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_LOCAL_OFFICE", "  ")
+    assert Settings().emwin_text_local_office_code is None
+
+
+@pytest.mark.parametrize("value", [" mrx ", "KMRX", "kmrx", "MRX"])
+def test_local_office_parsed(monkeypatch, value):
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_LOCAL_OFFICE", value)
+    assert Settings().emwin_text_local_office_code == "MRX"
+
+
+def _office_settings(tmp_path, office):
+    s = _settings(tmp_path, emwin_text_local_office=office)
+    (s.data_dir / "IMAGES").mkdir(exist_ok=True)
+    return s
+
+
+@pytest.mark.parametrize(
+    "value", ["Knoxville", "MR", "DY1", "MRX,OHX", "TJSJ", "K123", "ﬁx", "Kﬁx"]
+)
+def test_malformed_local_office_stops_web_only(tmp_path, value):
+    s = _office_settings(tmp_path, value)
+    with pytest.raises(ConfigError, match="SATDS_EMWIN_TEXT_LOCAL_OFFICE.*three-letter"):
+        validate_settings(s, role="web")
+    validate_settings(s, role="ingest")  # ingest never reads the setting
+
+
+def test_well_formed_local_office_passes(tmp_path):
+    # XYZ issues nothing: there is no list of offices to check against.
+    for value in ("XYZ", "kmrx", None):
+        validate_settings(_office_settings(tmp_path, value), role="web")
+
+
+def test_web_command_exits_on_a_malformed_local_office(tmp_path, monkeypatch, capsys):
+    import uvicorn
+
+    from sat_datasite import cli
+    from sat_datasite.config import get_settings
+
+    (tmp_path / "data").mkdir()
+    monkeypatch.setenv("SATDS_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("SATDS_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("SATDS_DB_PATH", str(tmp_path / "cache" / "i.db"))
+    monkeypatch.setenv("SATDS_EMWIN_TEXT_LOCAL_OFFICE", "Knoxville")
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: pytest.fail("web started"))
+    get_settings.cache_clear()
+    try:
+        assert cli.main(["web"]) == 2
+    finally:
+        get_settings.cache_clear()
+    err = capsys.readouterr().err
+    assert "configuration error: SATDS_EMWIN_TEXT_LOCAL_OFFICE" in err and "Knoxville" in err

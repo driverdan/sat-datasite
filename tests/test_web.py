@@ -1,5 +1,6 @@
 """Web pages, image serving and JSON API (tasks 6.1-6.6)."""
 
+import contextlib
 import hashlib
 import re
 import shutil
@@ -1167,6 +1168,7 @@ def test_text_api_shapes(text_client):
         "type": "SWO",
         "office": "DY1",
         "subject": "National",
+        "local": False,
         "history_url": "/emwin/text/swody1us/",
         "newest": {
             "id": "20261211T111453Z-500080",
@@ -1298,3 +1300,151 @@ def test_text_region_removed_pages_404(text_client, text_settings):
 def test_absurd_page_number_is_rejected(text_client, path):
     assert text_client.get(path + "?page=1000000").status_code == 200
     assert text_client.get(path + "?page=99999999999999999999999").status_code == 422
+
+
+# ---------------------------------------------------------------- local office
+
+TEXT_LOCAL_RE = re.compile(r'data-product="([^"]+)" class="local" data-local')
+BASE_TEXT_KEYS = [
+    "npwindin",
+    "afdindin",
+    "zfpindin",
+    "lsrindin",
+    "pnsindin",
+    "swody1us",
+    "pmdspdmd",
+]
+
+
+@contextlib.contextmanager
+def local_office_client(text_settings, office, seed=()):
+    """A client over the IN fixture plus ready ``seed`` product IDs, with a local office set."""
+    ingest(text_settings)
+    conn = db.connect(text_settings.db_path)
+    for product_id in seed:
+        dbseed.add_text(conn, product_id, "2026-12-11T10:00:00Z")
+    conn.commit()
+    conn.close()
+    settings = text_settings.model_copy(update={"emwin_text_local_office": office})
+    with TestClient(create_app(settings, status_client=FakeStatus(), clock=lambda: NOW)) as c:
+        yield c
+
+
+def test_local_office_first_within_subject(text_settings):
+    with local_office_client(text_settings, "iwx", seed=["ZFPIWXIN"]) as c:
+        r = c.get("/emwin/text/")
+        assert TEXT_PRODUCT_RE.findall(r.text) == [
+            "npwindin",
+            "zfpiwxin",
+            "afdindin",
+            "zfpindin",
+            "lsrindin",
+            "pnsindin",
+            "swody1us",
+            "pmdspdmd",
+        ]
+        assert TEXT_LOCAL_RE.findall(r.text) == ["zfpiwxin"]
+        # Sections keep their order: the local office moves rows, never subjects.
+        assert TEXT_SUBJECT_RE.findall(r.text)[:2] == [
+            "Watches, warnings &amp; advisories",
+            "Forecasts",
+        ]
+        assert 'local office, <span class="local-office">IWX</span>' in r.text
+
+
+def test_several_local_products_in_a_subject(text_settings):
+    with local_office_client(text_settings, "KIND", seed=["AFDIWXIN"]) as c:
+        r = c.get("/emwin/text/")
+        keys = TEXT_PRODUCT_RE.findall(r.text)
+        assert keys[1:4] == ["afdindin", "zfpindin", "afdiwxin"]
+        assert TEXT_LOCAL_RE.findall(r.text) == [
+            "npwindin",
+            "afdindin",
+            "zfpindin",
+            "lsrindin",
+            "pnsindin",
+        ]
+
+
+def test_local_office_never_marks_a_national_product(text_settings):
+    with local_office_client(text_settings, "SPD") as c:  # PMDSPDMD's designator
+        r = c.get("/emwin/text/")
+        assert TEXT_PRODUCT_RE.findall(r.text) == BASE_TEXT_KEYS
+        assert TEXT_LOCAL_RE.findall(r.text) == []
+        assert "data-local" not in r.text
+        assert _text_products(c)["pmdspdmd"]["local"] is False
+
+
+def test_local_office_does_not_show_hidden_bulletins(text_settings):
+    # SPSGSPSC names only NC zones, so it is hidden under regions=IN.
+    with local_office_client(text_settings, "GSP", seed=()) as c:
+        conn = db.connect(text_settings.db_path)
+        dbseed.add_text(conn, "AFDGSPSC", "2026-12-11T10:00:00Z", status="hidden")
+        conn.commit()
+        conn.close()
+        r = c.get("/emwin/text/")
+        assert TEXT_PRODUCT_RE.findall(r.text) == BASE_TEXT_KEYS
+        assert "spsgspsc" not in r.text and "afdgspsc" not in r.text
+        assert set(_text_products(c)) == set(BASE_TEXT_KEYS)
+        assert c.get("/emwin/text/afdgspsc/").status_code == 404
+
+
+def test_local_office_with_no_visible_product(text_settings):
+    with local_office_client(text_settings, "XYZ") as c:
+        r = c.get("/emwin/text/")
+        assert r.status_code == 200
+        assert "data-local" not in r.text
+        assert '<span class="local-office">XYZ</span>' in r.text
+
+
+@pytest.mark.parametrize("value", ["Knoxville", "mrx,ind", "<script>alert(1)</script>"])
+def test_unvalidated_local_office_marks_nothing(text_settings, value):
+    """``create_app`` without ``validate_settings``: a malformed value matches no office."""
+    with local_office_client(text_settings, value) as c:
+        r = c.get("/emwin/text/")
+        assert r.status_code == 200
+        assert TEXT_PRODUCT_RE.findall(r.text) == BASE_TEXT_KEYS
+        assert "data-local" not in r.text and "<script>alert" not in r.text.lower()
+        assert not any(p["local"] for p in _text_products(c).values())
+
+
+def test_no_local_office_marks_nothing(text_client):
+    r = text_client.get("/emwin/text/")
+    assert "data-local" not in r.text and 'class="local"' not in r.text
+    assert "local office" not in r.text
+    assert all(p["local"] is False for p in _text_products(text_client).values())
+
+
+def test_local_office_not_named_when_text_is_off(tmp_path, tree):
+    off = make_settings(
+        tmp_path, tree.root, emwin_text_national=False, emwin_text_local_office="IWX"
+    )
+    with TestClient(create_app(off, status_client=FakeStatus())) as c:
+        r = c.get("/emwin/text/")
+        assert "Text bulletins are not enabled" in r.text
+        assert "local office" not in r.text and "IWX" not in r.text
+
+
+def test_local_flag_in_api_and_order_unchanged(text_settings):
+    with local_office_client(text_settings, "IWX", seed=["ZFPIWXIN"]) as c:
+        products = c.get("/api/emwin/text/products").json()["products"]
+        # Subject, then display name: the same list as with no local office.
+        assert [p["key"] for p in products] == [
+            "npwindin",
+            "afdindin",
+            "zfpindin",
+            "zfpiwxin",
+            "lsrindin",
+            "pnsindin",
+            "swody1us",
+            "pmdspdmd",
+        ]
+        assert [p["key"] for p in products if p["local"]] == ["zfpiwxin"]
+        assert all(isinstance(p["local"], bool) for p in products)
+        assert c.get("/api/emwin/text/products/zfpiwxin").json()["product"]["local"] is True
+        assert c.get("/api/emwin/text/products/zfpindin").json()["product"]["local"] is False
+    plain = text_settings.model_copy(update={"emwin_text_local_office": None})
+    with TestClient(create_app(plain, status_client=FakeStatus())) as c:
+        assert [p["key"] for p in c.get("/api/emwin/text/products").json()["products"]] == [
+            p["key"] for p in products
+        ]

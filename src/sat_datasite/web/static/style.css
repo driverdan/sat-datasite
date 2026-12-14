@@ -1,6 +1,6 @@
 :root {
   --bg: #0d1117; --panel: #161b22; --fg: #e6edf3; --muted: #8b949e;
-  --accent: #58a6ff; --ok: #3fb950; --warn: #d29922; --bad: #f85149; --border: #30363d;
+  --accent: #58a6ff; --ok: #3fb950; --warn: #d29922; --bad: #f85149; --border: #30363d; --local: #39c5cf;
   color-scheme: dark;
 }
 * { box-sizing: border-box; }
@@ -81,6 +81,14 @@ table.catalog th:nth-child(5) { width: 4.5rem; }
 table.listing th, table.listing td { text-align: left; padding: .3rem .75rem .3rem 0; border-bottom: 1px solid var(--border); vertical-align: top; }
 table.listing th { color: var(--muted); font-weight: 400; font-size: .85rem; }
 table.listing time { white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* Local office rows (SATDS_EMWIN_TEXT_LOCAL_OFFICE). The edge is an inset shadow, not a
+   border: a border on one row of a collapsed, fixed-layout table shifts its columns. Every
+   catalog row gets the same left padding so the text clears the edge and columns stay in line.
+   The tint stays at 10%: more takes the muted headline text below AA contrast. */
+table.catalog th:first-child, table.catalog td:first-child { padding-left: .6rem; }
+table.catalog tr.local td { background: color-mix(in srgb, var(--local) 10%, transparent); }
+table.catalog tr.local td:first-child { box-shadow: inset 3px 0 var(--local); }
+table.catalog tr.local td.office, .local-office { color: var(--local); font-weight: 600; }
 .headline { color: var(--muted); }
 .bulletin-headline { font-weight: 600; }
 pre.bulletin { font: 13px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; padding: 1rem; overflow-x: auto; white-space: pre; tab-size: 8; }
