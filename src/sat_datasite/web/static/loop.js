@@ -8,6 +8,11 @@
 // while playing, or at once while paused (including when the visitor pauses or steps while
 // an update waits). Frames that failed to load are retried at each poll. The page works without this script: it then
 // shows the last frame, its time and a link to the history.
+//
+// Video export (OpenSpec change add-loop-video-export): the Export video button encodes the
+// loaded frames to a WebM file in the browser (WebCodecs VideoEncoder, written out by
+// webm.js) and downloads it. Nothing is sent to the server. The button stays hidden unless
+// the browser has an encoder for the loop's size, which it only has on HTTPS or localhost.
 (() => {
   "use strict";
 
@@ -15,6 +20,15 @@
   const POLL_MS = 60000; // live loops check for changes this often while visible
   const DECODES = 4; // concurrent image decodes
   const LOAD_TIMEOUT_MS = 60000; // a frame still loading after this is left out
+  // Video export. Both numbers were measured on 48 Full Disk frames in Firefox: about 5.7 MB
+  // and 13 s. Keyframes ignore the bitrate; it only sets how close the others stay to them.
+  const EXPORT_BITS_PER_PIXEL = 0.4; // per video frame
+  const EXPORT_KEY_EVERY = 12; // video frames from one keyframe to the next
+  const EXPORT_CODECS = [
+    ["vp09.00.50.08", "V_VP9"], // profile 0, level 5.0 (2048 x 2048 is over level 4), 8-bit
+    ["vp8", "V_VP8"],
+  ];
+  const REVOKE_MS = 60000; // a download's object URL is kept this long: revoking at once can cancel it
 
   const dataEl = document.getElementById("loop-data");
   const player = document.querySelector(".loop-player");
@@ -44,6 +58,9 @@
   const lastEl = q(".loop-last", document);
   const endEl = q(".loop-end", document); // "ending …" in the heading of an anchored loop
   const picker = q(".loop-picker", document);
+  const exportBtn = q(".loop-export");
+  const exportStatus = q(".loop-export-status");
+  const exportProgress = q(".loop-export-progress");
 
   // ------------------------------------------------------------ loading
 
@@ -150,6 +167,7 @@
     scrub.max = String(n - 1);
     const single = n < 2;
     for (const el of [playBtn, scrub, ...Object.values(buttons)]) el.disabled = single;
+    updateExportBtn(); // not in the list above: a live update must not enable it mid-export
     if (single) pause();
   }
 
@@ -183,6 +201,8 @@
     redraw();
     show(k);
     prune();
+    // A live loop's size can change to one the browser can encode.
+    if (started && exportBtn && exportBtn.hidden) offerExport();
   }
 
   // ------------------------------------------------------------ playback
@@ -273,6 +293,227 @@
     if (select) select.addEventListener("change", () => picker.submit());
   }
 
+  // ------------------------------------------------------------ video export
+
+  let exporting = false;
+
+  // The one place that decides whether the export button can be used.
+  function updateExportBtn() {
+    if (exportBtn) exportBtn.disabled = exporting || frames.length < 2;
+  }
+
+  // The video's size: the last frame's display image (`picture`), odd sides rounded up to
+  // even (some players show odd sizes badly). A frame's `width`/`height` are the source's,
+  // not this.
+  function exportSize(list) {
+    const last = list[list.length - 1].el;
+    const even = (n) => n + (n % 2);
+    return {
+      width: even(last.naturalWidth),
+      height: even(last.naturalHeight),
+      picture: { width: last.naturalWidth, height: last.naturalHeight },
+    };
+  }
+
+  // Make a keyframe say which colour matrix it was encoded with, and return that matrix as
+  // Matroska's number (6: BT.601, 1: BT.709), or null when it can't be told.
+  //
+  // Firefox converts the canvas with BT.601 but leaves the VP9 header saying "unknown", and
+  // players then guess BT.709 for a picture this large: greens come out visibly darker.
+  // Measured in Firefox 161, where playback ignores the container's Colour element and the
+  // encoder's own decoderConfig.colorSpace wrongly says bt709. So an unknown header is set
+  // to BT.601 here. A header that already names a matrix is left alone.
+  //
+  // VP9 keyframe, profile 0: byte 0 is the frame marker, profile and flags, bytes 1 to 3 the
+  // sync code, and the top 3 bits of byte 4 the colour space (0 unknown, 1 BT.601, 2 BT.709).
+  function stateColorMatrix(bytes, codecId) {
+    if (codecId !== "V_VP9") return 6; // VP8 is BT.601 by definition
+    const keyHeader =
+      bytes.length > 4 &&
+      (bytes[0] & 0xfc) === 0x80 &&
+      bytes[1] === 0x49 &&
+      bytes[2] === 0x83 &&
+      bytes[3] === 0x42;
+    if (!keyHeader) return null;
+    if (bytes[4] >> 5 === 0) bytes[4] |= 1 << 5;
+    return { 1: 6, 2: 1 }[bytes[4] >> 5] || null;
+  }
+
+  function encoderConfig(codec, { width, height }, speedMs) {
+    const framerate = 1000 / speedMs;
+    return {
+      codec,
+      width,
+      height,
+      // Must be set: the encoder budgets each frame from bitrate / framerate.
+      framerate,
+      bitrate: Math.round(EXPORT_BITS_PER_PIXEL * width * height * framerate),
+      latencyMode: "quality", // "realtime" may drop frames
+    };
+  }
+
+  // The first codec the browser can encode at this size, or null. VideoEncoder only exists
+  // in a secure context (HTTPS or localhost).
+  async function pickCodec(size, speedMs) {
+    if (typeof VideoEncoder === "undefined" || !globalThis.SatdsWebm) return null;
+    for (const [codec, id] of EXPORT_CODECS) {
+      try {
+        const { supported } = await VideoEncoder.isConfigSupported(
+          encoderConfig(codec, size, speedMs),
+        );
+        if (supported) return { codec, id };
+      } catch {
+        // an unknown codec string rejects; try the next
+      }
+    }
+    return null;
+  }
+
+  async function offerExport() {
+    if (!exportBtn || !frames.length) return;
+    if (await pickCodec(exportSize(frames), Number(speed.value))) exportBtn.hidden = false;
+  }
+
+  // Encode `list` (a snapshot of frames) as a constant-rate video: one video frame per loop
+  // frame, `speedMs` apart. The page's hold on the last frame is left out, so the file loops
+  // evenly in a player set to repeat. Returns a WebM Blob.
+  async function encodeVideo(list, speedMs, onProgress) {
+    const size = exportSize(list);
+    const picked = await pickCodec(size, speedMs); // again: the size may have changed
+    if (!picked) throw new Error("no WebM encoder for this size");
+
+    const canvas = document.createElement("canvas");
+    canvas.width = size.width;
+    canvas.height = size.height;
+    const ctx = canvas.getContext("2d", { alpha: false });
+
+    const chunks = [];
+    let matrix = null;
+    let failure = null;
+    let wake = () => {};
+    const encoder = new VideoEncoder({
+      output: (chunk) => {
+        const bytes = new Uint8Array(chunk.byteLength);
+        chunk.copyTo(bytes);
+        if (chunk.type === "key") matrix = stateColorMatrix(bytes, picked.id);
+        // Chunk times are in microseconds; the writer takes milliseconds.
+        chunks.push({
+          data: bytes,
+          ms: Math.round(chunk.timestamp / 1000),
+          key: chunk.type === "key",
+        });
+        onProgress(chunks.length, list.length);
+      },
+      error: (e) => {
+        failure = e;
+        wake();
+      },
+    });
+    encoder.addEventListener("dequeue", () => wake());
+    try {
+      encoder.configure(encoderConfig(picked.codec, size, speedMs));
+      for (let k = 0; k < list.length; k++) {
+        const img = list[k].el;
+        // Black behind transparency and around a frame of another shape, as on the stage.
+        ctx.fillStyle = "#000";
+        ctx.fillRect(0, 0, size.width, size.height);
+        // Fit inside the last frame's own size, not the padded canvas: a frame of that size
+        // is then drawn untouched at the top left, and the padding stays the last row and
+        // column. Whole pixels only: half a pixel of offset would blur the entire picture.
+        const { picture } = size;
+        const scale = Math.min(
+          picture.width / img.naturalWidth,
+          picture.height / img.naturalHeight,
+        );
+        const w = Math.round(img.naturalWidth * scale);
+        const h = Math.round(img.naturalHeight * scale);
+        const x = Math.floor((picture.width - w) / 2);
+        const y = Math.floor((picture.height - h) / 2);
+        ctx.drawImage(img, x, y, w, h);
+        const frame = new VideoFrame(canvas, {
+          timestamp: k * speedMs * 1000,
+          duration: speedMs * 1000,
+        });
+        try {
+          encoder.encode(frame, { keyFrame: k % EXPORT_KEY_EVERY === 0 });
+        } finally {
+          frame.close();
+        }
+        // Wait until the encoder has taken it, so frames don't pile up: a 2048 x 2048 frame
+        // is about 17 MB. The encoder may still hold a few it is working on.
+        while (encoder.encodeQueueSize > 0 && !failure) {
+          await new Promise((resolve) => {
+            wake = resolve;
+          });
+        }
+        if (failure) throw failure;
+      }
+      await encoder.flush();
+      if (failure) throw failure;
+    } finally {
+      if (encoder.state !== "closed") encoder.close();
+    }
+    // A dropped frame would shorten the video without anyone noticing.
+    if (chunks.length !== list.length) {
+      throw new Error(`encoder returned ${chunks.length} of ${list.length} frames`);
+    }
+    return globalThis.SatdsWebm.write({
+      codec: picked.id,
+      width: size.width,
+      height: size.height,
+      frameMs: speedMs,
+      chunks,
+      // Limited range, BT.709 primaries and transfer: an sRGB canvas, as encoders convert it.
+      color: matrix ? { matrix, range: 1, transfer: 1, primaries: 1 } : null,
+    });
+  }
+
+  function download(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = name;
+    link.hidden = true;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), REVOKE_MS);
+  }
+
+  // Works on a snapshot taken at the click: nothing the player does afterwards (a live
+  // update, a speed change, a pause or a step) reaches the video.
+  async function exportVideo() {
+    if (exporting || frames.length < 2) return;
+    const list = frames.slice();
+    const speedMs = Number(speed.value);
+    const hadFocus = document.activeElement === exportBtn;
+    exporting = true;
+    updateExportBtn();
+    // The status line is announced to screen readers, so it only says that the export
+    // started and how it ended. The counter next to it changes every frame and is not.
+    exportStatus.textContent = "Exporting video";
+    try {
+      const blob = await encodeVideo(list, speedMs, (done, total) => {
+        exportProgress.textContent = `${done}/${total}`;
+      });
+      const name = `${data.export_name || "loop"}-${list[list.length - 1].id}.webm`;
+      download(blob, name.replace(/[^A-Za-z0-9._-]/g, "_"));
+      exportStatus.textContent = "Video exported";
+    } catch (e) {
+      console.error("Loop export failed:", e);
+      exportStatus.textContent = "Export failed";
+    } finally {
+      exportProgress.textContent = "";
+      exporting = false;
+      updateExportBtn();
+      // A disabled button drops keyboard focus; give it back if nothing else took it.
+      const active = document.activeElement;
+      if (hadFocus && (!active || active === document.body)) exportBtn.focus();
+    }
+  }
+
+  if (exportBtn) exportBtn.addEventListener("click", exportVideo);
+
   // ------------------------------------------------------------ live updates
 
   const key = (list) => list.map((f) => f.display).join("\n");
@@ -325,6 +566,7 @@
     fallback.remove();
     controls.hidden = false;
     pos.hidden = false;
+    offerExport();
     const reduce = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (!reduce) play();
   }

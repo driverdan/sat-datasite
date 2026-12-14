@@ -842,6 +842,10 @@ def test_loop_page_no_js_fallback_anchored(client):
     assert "loop-mode live" not in html
     assert 'href="/goes-19/full-disk/band-13/">' in html
     assert f'<script src="{urls.static_url("loop.js")}" defer></script>' in html
+    # The WebM writer sets the global loop.js uses, so it comes first.
+    assert html.index(f'<script src="{urls.static_url("webm.js")}" defer></script>') < html.index(
+        f'<script src="{urls.static_url("loop.js")}" defer></script>'
+    )
 
 
 def _picker(html: str) -> str:
@@ -862,6 +866,38 @@ def test_loop_picker(seeded_client):
     assert f'<input type="hidden" name="end" value="{end}">' in picker
     r = seeded_client.get(base + "?frames=12")
     assert r.status_code == 200 and len(loop_data(r.text)["frames"]) == 12
+
+
+@pytest.mark.parametrize(
+    "page,api,name",
+    [
+        (
+            "/goes-19/full-disk/band-13/loop/",
+            "/api/goes-19/full-disk/products/band-13/loop",
+            "goes-19-full-disk-band-13",
+        ),
+        ("/emwin/radallak/loop/", "/api/emwin/products/radallak/loop", "emwin-radallak"),
+        (
+            "/emwin/radallak/loop/?end=20261120T211529Z-002141",
+            "/api/emwin/products/radallak/loop?end=20261120T211529Z-002141",
+            "emwin-radallak",
+        ),
+    ],
+)
+def test_loop_page_export_name(client, page, api, name):
+    """The page names the exported video's file; the API has no such field."""
+    assert loop_data(client.get(page).text)["export_name"] == name
+    assert "export_name" not in client.get(api).text
+
+
+def test_loop_page_export_control(client):
+    """The export button is hidden until the script finds an encoder. The status line is
+    announced politely; the frame counter, which changes every frame, is not announced."""
+    html = client.get("/goes-19/full-disk/band-13/loop/").text
+    controls = re.search(r'<div class="loop-controls" hidden>.*?</div>', html, re.S).group(0)
+    assert '<button type="button" class="loop-export" hidden>Export video</button>' in controls
+    assert '<span class="loop-export-status muted" role="status"></span>' in controls
+    assert '<span class="loop-export-progress muted" aria-hidden="true"></span>' in controls
 
 
 def test_loop_json_block_is_escaped(seeded_client):
@@ -903,7 +939,7 @@ def test_links_into_loops(client, page, link):
 def test_static_assets_are_versioned(seeded_client):
     """Pages link /static/ files with a content hash, so a deploy can't leave a stale cached copy."""
     html = seeded_client.get("/goes-19/full-disk/band-13/loop/").text
-    for name in ("style.css", "htmx.min.js", "loop.js"):
+    for name in ("style.css", "htmx.min.js", "webm.js", "loop.js"):
         assert f'"{urls.static_url(name)}"' in html
         assert seeded_client.get(urls.static_url(name)).status_code == 200
     assert '"/static/style.css"' not in html

@@ -555,7 +555,10 @@ def create_app(
         crumbs: list,
         history_url: str,
         poll_url: str,
+        export_name: str,
     ):
+        """A loop page. ``export_name`` is the stem of an exported video's file name: page data
+        only, not part of the loop JSON API."""
         live = end is None
         page_frames = loop["frames"]
         return templates.TemplateResponse(
@@ -577,6 +580,7 @@ def create_app(
                     "product": loop["product"],
                     "live": live,
                     "poll_url": poll_url if live else None,
+                    "export_name": export_name,
                     "frames": page_frames,
                 },
                 **(await status_context(conn)),
@@ -931,6 +935,7 @@ def create_app(
             ],
             history_url=urls.emwin_product_url(e),
             poll_url=urls.emwin_loop_api_url(e, frames=frames),
+            export_name=f"emwin-{e['key']}",
         )
 
     @app.get("/emwin/{key}/{image_id}/", response_class=HTMLResponse)
@@ -1027,6 +1032,7 @@ def create_app(
             ],
             history_url=urls.product_url(row),
             poll_url=urls.loop_api_url(row, frames=frames),
+            export_name=f"{row['sat_slug']}-{row['sector_slug']}-{row['key']}",
         )
 
     @app.get("/{sat}/{sector}/{key}/{ts}/", response_class=HTMLResponse)

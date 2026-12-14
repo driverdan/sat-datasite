@@ -41,6 +41,9 @@
           <option value="150">fast</option>
         </select>
       </label>
+      <button type="button" class="loop-export" hidden>Export video</button>
+      <span class="loop-export-status muted" role="status"></span>
+      <span class="loop-export-progress muted" aria-hidden="true"></span>
     </div>
   </div>
 
@@ -56,5 +59,6 @@
   <p><a href="{{ history_url }}">{{ heading }} history</a></p>
 
   <script type="application/json" id="loop-data">{{ data | tojson }}</script>
+  <script src="{{ static_url('webm.js') }}" defer></script>
   <script src="{{ static_url('loop.js') }}" defer></script>
 {% endblock %}

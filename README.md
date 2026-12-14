@@ -57,13 +57,13 @@ EMWIN text bulletins are under `/emwin/text/`. Their `{key}` is the 8-character 
 | `GET /{sat}/{sector}/` | Every product of the sector, grouped as Composites, Derived and Bands, each with its newest image. |
 | `GET /{sat}/{sector}/{key}/` | One product's history, newest first. Query: `date=YYYY-MM-DD`, `page=N`. |
 | `GET /{sat}/{sector}/{key}/{ts}/` | One product at one time, with older and newer links for that product, a switcher to every other product at its nearest time, and a color scale for derived products. |
-| `GET /{sat}/{sector}/{key}/loop/` | Animated loop of the product's last N images, played in the browser. Live (follows new images) unless `end={ts}` anchors it at that image. Query: `frames=1..48` (default 24; the page offers 12, 24 and 48). |
+| `GET /{sat}/{sector}/{key}/loop/` | Animated loop of the product's last N images, played in the browser. Live (follows new images) unless `end={ts}` anchors it at that image. Query: `frames=1..48` (default 24; the page offers 12, 24 and 48). **Export video** saves the loop as a WebM file, encoded in the browser: offered only where the browser can encode one, and only when the page is opened over HTTPS or on `localhost`. |
 | `GET /img/{sat}/{sector}/{key}/{ts}/{thumb,display}.{version}.webp` | Derivative image, cached for a year (`immutable`). An out-of-date version redirects (302) to the current one. Derived (L2) products are colorized. |
 | `GET /img/{sat}/{sector}/{key}/{ts}/original.{version}.png` | Original PNG, byte-identical (grayscale for derived products). Cached for one day. |
 | `GET /emwin/` | EMWIN and LRIT products grouped by subject (Radar, Satellite, Surface analysis, Marine, …), each with its newest image. |
 | `GET /emwin/{key}/` | One EMWIN product's history, newest first. Query: `date=YYYY-MM-DD`, `page=N`. |
 | `GET /emwin/{key}/{id}/` | One EMWIN image with its issue time and older and newer links. |
-| `GET /emwin/{key}/loop/` | Animated loop of an EMWIN product, as for imagery. Query: `frames=1..48`, `end={id}`. |
+| `GET /emwin/{key}/loop/` | Animated loop of an EMWIN product, as for imagery, with the same video export. Query: `frames=1..48`, `end={id}`. |
 | `GET /img/emwin/{key}/{id}/{thumb,display}.{version}.webp` | EMWIN derivative image; caching and redirects as for imagery. |
 | `GET /img/emwin/{key}/{id}/original.{version}.{gif,jpg,png}` | Original EMWIN or LRIT file, byte-identical, with its own extension. Cached for one day. |
 | `GET /emwin/text/` | EMWIN text products for the configured regions whose newest bulletin is not expired (past its end time, or with none and older than `SATDS_EMWIN_TEXT_MAX_AGE_HOURS`), grouped by subject (Watches, warnings & advisories, Forecasts, Marine, Reports & statements, National), each with that bulletin. |
