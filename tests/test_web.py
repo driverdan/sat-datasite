@@ -137,7 +137,7 @@ def test_unknown_images_404(client, path):
 def test_symlink_escaping_data_root_404(client):
     conn = db.connect(client.app.state.settings.db_path)
     row = db.get_product(conn, "goes-19", "full-disk", "band-14", "2026-12-11T10:30:20Z")
-    assert row is not None  # indexed and ready, but its file lives outside the data root
+    assert row is not None  # indexed and ready, but its file lives outside the SatDump directory
     r = client.get(
         f"/img/goes-19/full-disk/band-14/20261211T103020Z/original.{row['src_mtime_ns']}.png"
     )
@@ -214,7 +214,7 @@ def test_emwin_bad_requests_404(client):
 
 def test_emwin_symlink_escaping_data_root_404(client):
     row = _emwin_row(client, "radallak", "2026-11-20T22:00:00Z", "002300")
-    # Indexed and ready, but its file lives outside the data root.
+    # Indexed and ready, but its file lives outside the SatDump directory.
     assert client.get(urls.emwin_image_url(row, "original")).status_code == 404
 
 
@@ -510,10 +510,10 @@ def test_old_routes_are_gone(client):
     assert client.get("/api/goes-19/full-disk/20261211T100020Z").status_code == 404
 
 
-def test_urls_stable_after_rebuild(client, settings):
+def test_fresh_installation_gives_the_same_urls(client, settings):
     paths = ["/api/goes-19/full-disk/products", "/api/goes-19/full-disk/products/tpw"]
     before = [client.get(p).json() for p in paths]
-    shutil.rmtree(settings.cache_dir)
+    shutil.rmtree(settings.data_dir)
     ingest(settings)
     after = [client.get(p).json() for p in paths]
     assert before == after
@@ -1315,9 +1315,9 @@ def test_text_type_removed_from_catalog_is_gone_from_web(text_client, monkeypatc
     assert text_client.get("/api/emwin/text/products/zfpindin").status_code == 404
 
 
-def test_text_urls_stable_after_rebuild(text_client, text_settings):
+def test_fresh_installation_gives_the_same_text_urls(text_client, text_settings):
     before = text_client.get("/api/emwin/text/products").json()
-    shutil.rmtree(text_settings.cache_dir)
+    shutil.rmtree(text_settings.data_dir)
     ingest(text_settings)
     after = text_client.get("/api/emwin/text/products").json()
     assert before == after and after["products"]

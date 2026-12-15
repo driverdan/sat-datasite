@@ -211,7 +211,7 @@ def test_replaced_source_regenerates(settings, tree):
     ing.walk_and_index()
     process_all(ing)
     old = row(settings, rel)
-    old_thumb = settings.cache_dir / old["thumb_relpath"]
+    old_thumb = settings.data_dir / old["thumb_relpath"]
     assert old_thumb.exists()
     write_png(tree.root / rel, size=(80, 80), mtime=OLD_MTIME + 7)
     ing.walk_and_index()
@@ -220,7 +220,7 @@ def test_replaced_source_regenerates(settings, tree):
     assert new["status"] == "ready"
     assert new["thumb_relpath"] != old["thumb_relpath"]
     assert str((OLD_MTIME + 7) * 10**9) in new["thumb_relpath"]
-    assert (settings.cache_dir / new["thumb_relpath"]).exists()
+    assert (settings.data_dir / new["thumb_relpath"]).exists()
     assert not old_thumb.exists()
     ing.close()
 
@@ -239,7 +239,7 @@ def test_deleted_scan_dir_removed_with_derivatives(settings, tree):
     ing = _ready_all(settings)
     victim = tree.scan(*FD11)
     thumbs = [
-        settings.cache_dir / r[0]
+        settings.data_dir / r[0]
         for r in ing.conn.execute(
             "SELECT thumb_relpath FROM products WHERE src_relpath LIKE ?", (f"%{FD11[2]}%",)
         )
@@ -320,7 +320,7 @@ def test_missing_l2_root_keeps_derived_rows(settings, tree, caplog):
     assert stats.removed == 1  # the imagery file
     keys = {r[0] for r in ing.conn.execute("SELECT key FROM products WHERE kind = 'derived'")}
     assert keys == {"tpw", "acha", "xyz"}
-    assert all((settings.cache_dir / f).exists() for f in derived_files)
+    assert all((settings.data_dir / f).exists() for f in derived_files)
     assert "L2/ is missing or unreadable" in caplog.text
     ing.close()
 
@@ -352,7 +352,7 @@ def test_newest_scan_processed_first(settings):
     process_all(ing)
     times = []
     for job in order:
-        rel = str(Path(job.src_path).relative_to(settings.data_dir))
+        rel = str(Path(job.src_path).relative_to(settings.satdump_dir))
         if job.table == "products":
             sql = (
                 "SELECT s.start_time FROM products p JOIN scans s ON s.id=p.scan_id "
@@ -406,7 +406,7 @@ def test_worker_crash_recovers(settings, tree):
     r = row(settings, rel)
     assert r["status"] == "ready"
     assert r["worker_deaths"] >= 1
-    Image.open(settings.cache_dir / r["thumb_relpath"]).verify()
+    Image.open(settings.data_dir / r["thumb_relpath"]).verify()
 
 
 class _BrokenOnFirstSubmit(InlineExecutor):
@@ -456,7 +456,7 @@ def test_startup_cleans_tmp_and_resets_processing(settings):
         "WHERE src_relpath=?",
         (rel,),
     )
-    tmp = settings.cache_dir / (r["thumb_relpath"] + ".tmp")
+    tmp = settings.data_dir / (r["thumb_relpath"] + ".tmp")
     tmp.write_bytes(b"partial")
     ing.close()
     assert row(settings, rel)["status"] != "ready"  # not visible while incomplete
@@ -465,11 +465,11 @@ def test_startup_cleans_tmp_and_resets_processing(settings):
     assert not tmp.exists()
     assert row(settings, rel)["status"] == "pending"
     # orphaned derivative from the reset row is cleaned up too
-    assert not (settings.cache_dir / r["thumb_relpath"]).exists()
+    assert not (settings.data_dir / r["thumb_relpath"]).exists()
     ing2.run_once()
     r2 = row(settings, rel)
     assert r2["status"] == "ready"
-    Image.open(settings.cache_dir / r2["thumb_relpath"]).verify()
+    Image.open(settings.data_dir / r2["thumb_relpath"]).verify()
 
 
 def test_drain_requeues_unfinished(settings):
@@ -495,7 +495,7 @@ def test_restart_does_not_regenerate(settings):
     inline(settings).run_once()
     conn = db.connect(settings.db_path)
     paths = [
-        settings.cache_dir / r[0]
+        settings.data_dir / r[0]
         for r in conn.execute("SELECT thumb_relpath FROM products WHERE status='ready'")
     ]
     mtimes = {p: p.stat().st_mtime_ns for p in paths}

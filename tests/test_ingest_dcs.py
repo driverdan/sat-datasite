@@ -271,7 +271,9 @@ def test_truncated_file_is_an_error_row_retried_later(tmp_path, dcs_tree, caplog
     assert rows(settings, "attempts")[DCS_TRUNCATED] == 2
 
 
-def test_symlink_target_outside_the_data_directory_is_never_opened(tmp_path, dcs_tree, monkeypatch):
+def test_symlink_target_outside_the_satdump_directory_is_never_opened(
+    tmp_path, dcs_tree, monkeypatch
+):
     settings = cfg(tmp_path, dcs_tree)
     opened: list[str] = []
     real_open = open
@@ -287,7 +289,7 @@ def test_symlink_target_outside_the_data_directory_is_never_opened(tmp_path, dcs
     assert any(p.endswith(".dcs.json") for p in opened)
     status, error, readings = rows(settings, "status, last_error, readings")[DCS_LINK]
     assert status == "error" and readings is None
-    assert "outside the data directory" in error
+    assert "outside the SatDump directory" in error
     conn = db.connect(settings.db_path)
     count = conn.execute("SELECT COUNT(*) FROM dcs_messages WHERE readings LIKE '%77.77%'")
     assert count.fetchone()[0] == 0

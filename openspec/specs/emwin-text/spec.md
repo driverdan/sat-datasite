@@ -26,7 +26,7 @@ The system SHALL discover files in `EMWIN/Text/` named `<X>_<…>_C_KWIN_<YYYYMM
 - **THEN** nothing is indexed for it and ingest continues without error
 
 #### Scenario: No Text directory
-- **WHEN** the data directory has `EMWIN/` but no `EMWIN/Text/`
+- **WHEN** the SatDump directory has `EMWIN/` but no `EMWIN/Text/`
 - **THEN** ingest runs normally and logs no error about it
 
 ### Requirement: Foreign and excluded bulletins
@@ -178,7 +178,7 @@ A bulletin's time SHALL be the 14-digit timestamp after `KWIN`. Two bulletins of
 - **THEN** both are listed, and the `421240` one is the newer in history and navigation
 
 ### Requirement: Only settled, readable bulletins become visible
-A bulletin SHALL become visible only after its file has been unmodified for the settle interval and has been read in full. A file that cannot be read SHALL be retried with backoff and not shown meanwhile. A file larger than 1 MiB SHALL NOT be shown. A file whose resolved path is outside the data directory SHALL NOT be read or shown. A single run of `ingest --once` SHALL read every settled bulletin before it exits.
+A bulletin SHALL become visible only after its file has been unmodified for the settle interval and has been read in full. A file that cannot be read SHALL be retried with backoff and not shown meanwhile. A file larger than 1 MiB SHALL NOT be shown. A file whose resolved path is outside the SatDump directory SHALL NOT be read or shown. A single run of `ingest --once` SHALL read every settled bulletin before it exits.
 
 #### Scenario: File still being written
 - **WHEN** a bulletin file was modified more recently than the settle interval
@@ -192,8 +192,8 @@ A bulletin SHALL become visible only after its file has been unmodified for the 
 - **WHEN** a file with a matching name is 5 MiB
 - **THEN** it is not visible for as long as it stays that size
 
-#### Scenario: Symlink escaping the data directory
-- **WHEN** a matching name in `EMWIN/Text/` is a symlink to a file outside the data directory
+#### Scenario: Symlink escaping the SatDump directory
+- **WHEN** a matching name in `EMWIN/Text/` is a symlink to a file outside the SatDump directory
 - **THEN** the target is not read, and the bulletin appears in no catalog, history or API response
 
 #### Scenario: One-shot ingest over a backlog
@@ -219,16 +219,12 @@ For types the catalog marks as having headlines, the system SHALL record a bulle
 - **WHEN** a `PNS` bulletin has no line that starts and ends with `...`
 - **THEN** it has no headline and its listings show none
 
-### Requirement: Bulletin URLs
+### Requirement: Bulletin URL form
 Bulletin pages SHALL be addressed by product key, then bulletin ID, never by internal database identifiers. The product key SHALL be the product ID in lower case. The bulletin ID SHALL be `<YYYYMMDD>T<hhmmss>Z-<seq>`, with the sequence number always included. No EMWIN image URL or imagery API URL SHALL change.
 
 #### Scenario: Bulletin page URL
 - **WHEN** a page links to the `ZFPINDIN` bulletin issued at `2026-12-11T11:14:53Z` with sequence `428726`
 - **THEN** the link is `/emwin/text/zfpindin/20261211T111453Z-428726/`
-
-#### Scenario: Index rebuilt
-- **WHEN** the index is deleted and rebuilt from the same source files
-- **THEN** previously issued bulletin URLs resolve to the same content
 
 #### Scenario: Malformed bulletin ID
 - **WHEN** a visitor requests `/emwin/text/zfpindin/not-a-time/` or `/emwin/text/zfpindin/20261211T111453Z/`
@@ -237,6 +233,10 @@ Bulletin pages SHALL be addressed by product key, then bulletin ID, never by int
 #### Scenario: EMWIN image pages unaffected
 - **WHEN** a visitor opens `/emwin/radallak/` after this change
 - **THEN** the page is the `RADALLAK` image history, as before
+
+#### Scenario: Fresh installation
+- **WHEN** a fresh installation indexes the same SatDump output as an earlier one
+- **THEN** bulletin URLs issued by the earlier one resolve to the same content
 
 ### Requirement: Text catalog page
 The page `/emwin/text/` SHALL list every product whose newest visible bulletin is not expired, with its display name, issuing office, and that bulletin's time and headline, linked to it. Products SHALL be grouped by subject in a fixed order: Watches, warnings & advisories, Forecasts, Marine, Reports & statements, National. Within a subject the order SHALL be local first, then by display name. A subject with no listed product is omitted. When nothing is listed, the page SHALL load and say so.
@@ -316,7 +316,7 @@ The page `/emwin/text/{key}/{id}/` SHALL show the bulletin's text in a fixed-wid
 - **THEN** its page returns 404
 
 ### Requirement: Original bulletin serving
-The system SHALL serve a bulletin's source file byte-for-byte at `/emwin/text/{key}/{id}/original.txt` as `text/plain; charset=utf-8` with `X-Content-Type-Options: nosniff`, cached for a day. It SHALL serve only a path recorded in the index, after checking that the resolved path stays inside the data directory. The bulletin page SHALL apply the same check before reading the file. When the source file is missing, unreadable or larger than 1 MiB, the page and the original SHALL both return 404.
+The system SHALL serve a bulletin's source file byte-for-byte at `/emwin/text/{key}/{id}/original.txt` as `text/plain; charset=utf-8` with `X-Content-Type-Options: nosniff`, cached for a day. It SHALL serve only a path recorded in the index, after checking that the resolved path stays inside the SatDump directory. The bulletin page SHALL apply the same check before reading the file. When the source file is missing, unreadable or larger than 1 MiB, the page and the original SHALL both return 404.
 
 #### Scenario: File grown past the limit
 - **WHEN** an indexed bulletin's file has grown past 1 MiB since it was read
@@ -327,7 +327,7 @@ The system SHALL serve a bulletin's source file byte-for-byte at `/emwin/text/{k
 - **THEN** the response is the source file byte-for-byte, served as `text/plain; charset=utf-8` with the `nosniff` header
 
 #### Scenario: File replaced by an escaping symlink
-- **WHEN** an indexed bulletin's file is replaced by a symlink pointing outside the data directory
+- **WHEN** an indexed bulletin's file is replaced by a symlink pointing outside the SatDump directory
 - **THEN** its page and its original both return 404
 
 ### Requirement: Bulletin removal and delete guard

@@ -202,8 +202,8 @@ def test_run_once_produces_ready_rows(settings):
 def test_cli_ingest_once(settings, tmp_path):
     env = dict(
         os.environ,
+        SATDS_SATDUMP_DIR=str(settings.satdump_dir),
         SATDS_DATA_DIR=str(settings.data_dir),
-        SATDS_CACHE_DIR=str(settings.cache_dir),
         SATDS_DB_PATH=str(settings.db_path),
         SATDS_SETTLE_SECONDS="0",
         SATDS_INGEST_WORKERS="2",

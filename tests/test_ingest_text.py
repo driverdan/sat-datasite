@@ -226,7 +226,7 @@ def test_read_decides_ready_hidden_or_error(tmp_path, text_tree, caplog):
     assert detail[TXT_LSR] == ("", None)  # bytes that are not UTF-8 do not stop the read
     errors = rows(settings, "last_error, attempts, headline, prefixes")
     assert "larger than" in errors[TXT_BIG][0]
-    assert "outside the data directory" in errors[TXT_LINK][0]
+    assert "outside the SatDump directory" in errors[TXT_LINK][0]
     assert errors[TXT_LINK][1:] == (1, None, "")
     # Nothing about the link's target is recorded, not even its size or mtime.
     assert rows(settings, "src_size, src_mtime_ns")[TXT_LINK] == (0, 0)
@@ -644,7 +644,7 @@ def test_pass_and_census_logs(tmp_path, text_tree, caplog):
     )
 
 
-def test_ingest_never_changes_the_data_directory(tmp_path, text_tree):
+def test_ingest_never_changes_the_satdump_directory(tmp_path, text_tree):
     before = snapshot(text_tree.root)
     ingestor(cfg(tmp_path, text_tree)).run_once()
     assert snapshot(text_tree.root) == before
@@ -668,7 +668,7 @@ def test_walk_does_not_stat_a_symlinks_target(text_tree, monkeypatch):
 
 
 def test_read_step_reads_before_taking_the_write_lock(tmp_path, text_tree, monkeypatch):
-    """Files are read outside the transaction, so a slow data mount cannot hold the lock."""
+    """Files are read outside the transaction, so a slow SatDump mount cannot hold the lock."""
     ing = ingestor(cfg(tmp_path, text_tree))
     ing.walk_and_index()
     in_transaction: list[bool] = []

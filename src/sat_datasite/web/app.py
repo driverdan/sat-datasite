@@ -201,11 +201,11 @@ def create_app(
         if version != row["src_mtime_ns"]:
             return RedirectResponse(current_url, status_code=302)
         if variant == "original":
-            root, rel, cache = settings.data_dir, row["src_relpath"], ORIGINAL_CACHE
+            root, rel, cache = settings.satdump_dir, row["src_relpath"], ORIGINAL_CACHE
             media = ORIGINAL_MEDIA[urls.source_ext(row)]
         else:
             root, rel, media, cache = (
-                settings.cache_dir,
+                settings.data_dir,
                 row[f"{variant}_relpath"],
                 "image/webp",
                 DERIVATIVE_CACHE,
@@ -428,10 +428,10 @@ def create_app(
     def bulletin_bytes(e: dict) -> bytes:
         """The bulletin's source file, from its stored relpath, for the page and the original.
 
-        404 unless it is inside the data directory, readable and within the size limit. A
+        404 unless it is inside the SatDump directory, readable and within the size limit. A
         bulletin is not stat'ed again once read, so the limit is applied here on every read.
         """
-        real_root = os.path.realpath(settings.data_dir)
+        real_root = os.path.realpath(settings.satdump_dir)
         real = os.path.realpath(os.path.join(real_root, e["src_relpath"]))
         if not real.startswith(real_root + os.sep) or not os.path.isfile(real):
             raise HTTPException(404)

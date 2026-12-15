@@ -143,7 +143,7 @@ def test_changed_emwin_file_is_reprocessed(settings, tree):
     os.utime(path, (OLD_MTIME + 10, OLD_MTIME + 10))
     stats = ing.walk_and_index()
     assert stats.emwin_changed == 1
-    assert not (settings.cache_dir / old).exists()
+    assert not (settings.data_dir / old).exists()
     process_all(ing)
     row = ing.conn.execute(
         "SELECT status, thumb_relpath FROM emwin_images WHERE src_relpath = ?",
@@ -237,7 +237,7 @@ def test_recover_covers_both_tables(settings):
     orphan.write_bytes(b"x")
     ing = inline(settings)
     assert not orphan.exists()
-    assert all((settings.cache_dir / k).exists() for k in kept)
+    assert all((settings.data_dir / k).exists() for k in kept)
     assert (
         ing.conn.execute("SELECT status FROM emwin_images WHERE product_id='G10FDIUS'").fetchone()[
             0
@@ -272,8 +272,8 @@ def test_deleted_emwin_file_is_removed_with_derivatives(settings, tree):
     stats = ing.walk_and_index()
     assert stats.emwin_removed == 1
     assert _count(ing, f"src_relpath = '{rel}'") == 0
-    assert not (settings.cache_dir / thumb).exists()
-    assert not (settings.cache_dir / display).exists()
+    assert not (settings.data_dir / thumb).exists()
+    assert not (settings.data_dir / display).exists()
     ing.close()
 
 

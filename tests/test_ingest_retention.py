@@ -121,7 +121,7 @@ def test_prune_removes_expired_sources_rows_and_derivatives(old, cfg, caplog):
     index_all(ing)
     assert counts(cfg) == (18, 14)  # build_tree's 13 + 5, and its 10 + 3 + 1
     derivs = [
-        cfg.cache_dir / p
+        cfg.data_dir / p
         for row in query(
             cfg,
             "SELECT thumb_relpath, display_relpath FROM products "
@@ -129,7 +129,7 @@ def test_prune_removes_expired_sources_rows_and_derivatives(old, cfg, caplog):
         )
         for p in row
     ] + [
-        cfg.cache_dir / p
+        cfg.data_dir / p
         for row in query(
             cfg,
             "SELECT thumb_relpath, display_relpath FROM emwin_images "
@@ -147,7 +147,7 @@ def test_prune_removes_expired_sources_rows_and_derivatives(old, cfg, caplog):
     assert query(cfg, "SELECT 1 FROM scans WHERE start_time < '2026-11-11'") == []
     assert counts(cfg) == (13, 11)
     assert not any(p.exists() for p in derivs)
-    # No empty cache directories are left behind either.
+    # No empty derivatives directories are left behind either.
     assert not any(p.parent.exists() for p in derivs)
     # Everything newer is untouched and still viewable.
     assert query(cfg, "SELECT COUNT(*) FROM products WHERE status = 'ready'") == [(12,)]
@@ -178,7 +178,7 @@ def test_prune_removes_expired_sources_rows_and_derivatives(old, cfg, caplog):
     ing.close()
 
 
-def test_retention_off_never_touches_the_data_directory(tmp_path, old):
+def test_retention_off_never_touches_the_satdump_directory(tmp_path, old):
     """imagery-ingest "Writable source with retention off"; retention "No period configured"."""
     settings = make_settings(tmp_path, old.root)
     for path in (old.images / "Unknown", old.root / OLD_FD):
@@ -388,7 +388,7 @@ def test_empty_mount_still_trips_the_guard_with_retention_on(tmp_path, old, capl
     index_all(ing)
     indexed = counts(settings)
     os.rename(old.root, tmp_path / "real_data")
-    (old.root / "IMAGES").mkdir(parents=True)  # the data directory is now an empty mount
+    (old.root / "IMAGES").mkdir(parents=True)  # the SatDump directory is now an empty mount
     with caplog.at_level(logging.WARNING, logger="sat_datasite.ingest"):
         stats = ing.walk_and_index()
         assert ing.prune_if_due() == PRUNE_DONE  # no scans: nothing to prune
@@ -455,7 +455,7 @@ def test_unreadable_scan_keeps_all_its_rows(old, cfg):
         OLD_FD + "/%",
     )
     assert [r[0] for r in rows] == ["ready"] * 3
-    assert all((cfg.cache_dir / r[1]).is_file() for r in rows)
+    assert all((cfg.data_dir / r[1]).is_file() for r in rows)
     ing.close()
 
 
@@ -478,7 +478,7 @@ def test_row_orphaned_by_an_interrupted_prune_is_cleaned_up(tmp_path, old):
     )[0][0]
     assert ing.prune_if_due() == PRUNE_DONE
     assert old_rows(settings) == []
-    assert not (settings.cache_dir / thumb).exists()
+    assert not (settings.data_dir / thumb).exists()
     assert ing.walk_and_index().emwin_removal_skipped == 0
     ing.close()
 

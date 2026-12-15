@@ -53,9 +53,11 @@ class Settings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="SATDS_", extra="ignore")
 
+    # SatDump's live output. Only the retention prune may delete from it.
+    satdump_dir: Path = Path("/satdump")
+    # The app's own permanent data: the index and the derivatives.
     data_dir: Path = Path("/data")
-    cache_dir: Path = Path("/cache")
-    db_path: Path = Path("/cache/index.sqlite3")
+    db_path: Path = Path("/data/index.sqlite3")
     satdump_status_url: str = "http://host.docker.internal:8080/api"
     host: str = "0.0.0.0"
     port: int = 8000
@@ -72,7 +74,7 @@ class Settings(BaseSettings):
     stale_minutes_mesoscale: float = 45
     stale_minutes_goes18_full_disk: float = 240
     stale_minutes_emwin: float = 45
-    # Days of SatDump output to keep. Unset: nothing is ever deleted from the data directory.
+    # Days of SatDump output to keep. Unset: nothing is ever deleted from the SatDump directory.
     retention_days: float | None = None
     # EMWIN text bulletins (change add-emwin-text). Regions are two-letter zone-code
     # prefixes, comma separated: US states and marine areas. National products are separate.
@@ -126,7 +128,7 @@ class Settings(BaseSettings):
 
     @property
     def derivatives_dir(self) -> Path:
-        return self.cache_dir / "derivatives"
+        return self.data_dir / "derivatives"
 
     @property
     def default_product_keys(self) -> list[str]:
@@ -196,16 +198,47 @@ def _writable_dir(path: Path) -> bool:
     return os.access(path, os.W_OK | os.X_OK)
 
 
+def _check_dirs_apart(settings: Settings) -> None:
+    """Raise ConfigError if the app's own files would go into SatDump's output.
+
+    ``SATDS_DATA_DIR`` once named the SatDump output, so an old configuration could point the
+    app at the live archive. Two container mounts of one host directory have unrelated paths;
+    the ``IMAGES/`` test catches those. Creates nothing.
+    """
+    satdump = settings.satdump_dir.resolve()
+    data = settings.data_dir.resolve()
+    db_dir = settings.db_path.resolve().parent
+    hint = (
+        "SATDS_DATA_DIR is the app's own data directory; "
+        "set SATDS_SATDUMP_DIR to the SatDump output"
+    )
+    if (data / "IMAGES").is_dir():
+        raise ConfigError(
+            f"SATDS_DATA_DIR: {settings.data_dir} holds SatDump output (IMAGES/). {hint}"
+        )
+    if data.is_relative_to(satdump) or satdump.is_relative_to(data):
+        raise ConfigError(
+            f"SATDS_DATA_DIR: {settings.data_dir} and the SatDump directory "
+            f"{settings.satdump_dir} must be separate, neither inside the other. {hint}"
+        )
+    if db_dir.is_relative_to(satdump) or (db_dir / "IMAGES").is_dir():
+        raise ConfigError(
+            f"SATDS_DB_PATH: {settings.db_path} is in the SatDump output; "
+            "put the database in the data directory (SATDS_DATA_DIR)"
+        )
+
+
 def validate_settings(settings: Settings, role: Literal["web", "ingest"]) -> None:
     """Check settings for the given process role; raise ConfigError naming the bad setting."""
-    data = settings.data_dir
-    if not data.is_dir():
-        raise ConfigError(f"SATDS_DATA_DIR: data directory {data} does not exist")
-    if not os.access(data, os.R_OK | os.X_OK):
-        raise ConfigError(f"SATDS_DATA_DIR: data directory {data} is not readable")
-    if role == "ingest" and not (data / "IMAGES").is_dir():
+    _check_dirs_apart(settings)  # first: nothing may be created before it
+    satdump = settings.satdump_dir
+    if not satdump.is_dir():
+        raise ConfigError(f"SATDS_SATDUMP_DIR: SatDump directory {satdump} does not exist")
+    if not os.access(satdump, os.R_OK | os.X_OK):
+        raise ConfigError(f"SATDS_SATDUMP_DIR: SatDump directory {satdump} is not readable")
+    if role == "ingest" and not (satdump / "IMAGES").is_dir():
         raise ConfigError(
-            f"SATDS_DATA_DIR: {data} has no IMAGES/ directory; is the SatDump output mounted?"
+            f"SATDS_SATDUMP_DIR: {satdump} has no IMAGES/ directory; is the SatDump output mounted?"
         )
     days = settings.retention_days
     if days is not None:
@@ -215,9 +248,9 @@ def validate_settings(settings: Settings, role: Literal["web", "ingest"]) -> Non
                 f"SATDS_RETENTION_DAYS: retention period {days} must be a number of days "
                 f"between 1 and {MAX_RETENTION_DAYS}"
             )
-        if role == "ingest" and not os.access(data, os.W_OK):
+        if role == "ingest" and not os.access(satdump, os.W_OK):
             raise ConfigError(
-                f"SATDS_RETENTION_DAYS: retention is enabled but the data directory {data} is "
+                f"SATDS_RETENTION_DAYS: retention is enabled but the SatDump directory {satdump} is "
                 "not writable; mount it read-write or unset SATDS_RETENTION_DAYS"
             )
     for entry in settings.emwin_text_region_entries:
@@ -249,8 +282,8 @@ def validate_settings(settings: Settings, role: Literal["web", "ingest"]) -> Non
             parse_text_max_age_hours(settings.emwin_text_max_age_hours)
         except ValueError as exc:
             raise ConfigError(f"SATDS_EMWIN_TEXT_MAX_AGE_HOURS: {exc}") from None
-    if not _writable_dir(settings.cache_dir):
-        raise ConfigError(f"SATDS_CACHE_DIR: cache directory {settings.cache_dir} is not writable")
+    if not _writable_dir(settings.data_dir):
+        raise ConfigError(f"SATDS_DATA_DIR: data directory {settings.data_dir} is not writable")
     if not _writable_dir(settings.db_path.parent):
         raise ConfigError(
             f"SATDS_DB_PATH: database directory {settings.db_path.parent} is not writable"

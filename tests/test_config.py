@@ -17,16 +17,21 @@ def _clean_env(monkeypatch):
 
 def test_defaults():
     s = Settings()
+    assert s.satdump_dir == Path("/satdump")
     assert s.data_dir == Path("/data")
-    assert s.cache_dir == Path("/cache")
-    assert s.db_path == Path("/cache/index.sqlite3")
+    assert s.db_path == Path("/data/index.sqlite3")
     assert s.poll_seconds == 15
     assert s.default_product_keys == ["abi-false-color", "band-13", "band-2"]
 
 
 def test_override_data_dir(monkeypatch):
-    monkeypatch.setenv("SATDS_DATA_DIR", "/srv/satdump")
-    assert Settings().data_dir == Path("/srv/satdump")
+    monkeypatch.setenv("SATDS_DATA_DIR", "/srv/sat-datasite")
+    assert Settings().derivatives_dir == Path("/srv/sat-datasite/derivatives")
+
+
+def test_override_satdump_dir(monkeypatch):
+    monkeypatch.setenv("SATDS_SATDUMP_DIR", "/srv/satdump")
+    assert Settings().satdump_dir == Path("/srv/satdump")
 
 
 def test_stale_thresholds():
@@ -37,38 +42,127 @@ def test_stale_thresholds():
 
 
 def _settings(tmp_path, **kw):
-    data = tmp_path / "data"
-    data.mkdir(exist_ok=True)
-    base = dict(data_dir=data, cache_dir=tmp_path / "cache", db_path=tmp_path / "cache" / "i.db")
+    satdump = tmp_path / "satdump"
+    satdump.mkdir(exist_ok=True)
+    base = dict(satdump_dir=satdump, data_dir=tmp_path / "data", db_path=tmp_path / "data" / "i.db")
     base.update(kw)
     return Settings(**base)
 
 
-def test_missing_data_dir(tmp_path):
-    s = _settings(tmp_path, data_dir=tmp_path / "nope")
-    with pytest.raises(ConfigError, match="SATDS_DATA_DIR"):
+def test_missing_satdump_dir(tmp_path):
+    s = _settings(tmp_path, satdump_dir=tmp_path / "nope")
+    with pytest.raises(ConfigError, match="SATDS_SATDUMP_DIR"):
         validate_settings(s, role="web")
 
 
-def test_data_dir_without_images_ingest_only(tmp_path):
+def test_satdump_dir_without_images_ingest_only(tmp_path):
     s = _settings(tmp_path)
-    with pytest.raises(ConfigError, match="SATDS_DATA_DIR.*IMAGES"):
+    with pytest.raises(ConfigError, match="SATDS_SATDUMP_DIR.*IMAGES"):
         validate_settings(s, role="ingest")
     validate_settings(s, role="web")  # web does not require IMAGES/
-    (s.data_dir / "IMAGES").mkdir()
+    (s.satdump_dir / "IMAGES").mkdir()
     validate_settings(s, role="ingest")
 
 
-def test_unwritable_cache_dir(tmp_path):
+def test_unwritable_data_dir(tmp_path):
     ro = tmp_path / "ro"
     ro.mkdir()
     ro.chmod(0o500)
     try:
-        s = _settings(tmp_path, cache_dir=ro / "cache")
-        with pytest.raises(ConfigError, match="SATDS_CACHE_DIR"):
+        s = _settings(tmp_path, data_dir=ro / "data")
+        with pytest.raises(ConfigError, match="SATDS_DATA_DIR"):
             validate_settings(s, role="web")
     finally:
         ro.chmod(0o700)
+
+
+# ------------------------------------------------------------------ directories kept apart
+
+
+def _entries(root):
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+
+
+def _refused(settings, root, role, *names):
+    """Validation fails, names every setting in ``names`` and creates nothing under ``root``."""
+    before = _entries(root)
+    with pytest.raises(ConfigError) as exc:
+        validate_settings(settings, role=role)
+    assert str(exc.value).startswith(names[0])
+    assert all(name in str(exc.value) for name in names)
+    assert _entries(root) == before
+
+
+BOTH_DIRS = ("SATDS_DATA_DIR", "SATDS_SATDUMP_DIR")
+both_roles = pytest.mark.parametrize("role", ["web", "ingest"])
+
+
+@both_roles
+def test_data_dir_holding_satdump_output_is_refused(tmp_path, role):
+    """As with a configuration from before the rename, whose SatDump directory is not set."""
+    old = tmp_path / "live_output"
+    (old / "IMAGES").mkdir(parents=True)
+    s = _settings(tmp_path, satdump_dir=tmp_path / "nope", data_dir=old, db_path=old / "i.db")
+    _refused(s, tmp_path, role, *BOTH_DIRS)
+
+
+@both_roles
+@pytest.mark.parametrize(
+    ("satdump", "data"),
+    [("satdump", "satdump"), ("satdump", "satdump/app"), ("srv/satdump", "srv")],
+    ids=["same", "data inside", "satdump inside"],
+)
+def test_nested_directories_are_refused(tmp_path, role, satdump, data):
+    (tmp_path / satdump).mkdir(parents=True)
+    s = _settings(tmp_path, satdump_dir=tmp_path / satdump, data_dir=tmp_path / data)
+    _refused(s, tmp_path, role, *BOTH_DIRS)
+
+
+@both_roles
+def test_data_dir_linked_to_the_satdump_directory_is_refused(tmp_path, role):
+    (tmp_path / "satdump").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "satdump")
+    s = _settings(tmp_path, data_dir=tmp_path / "link")
+    _refused(s, tmp_path, role, *BOTH_DIRS)
+
+
+@both_roles
+@pytest.mark.parametrize("db", ["satdump/i.db", "satdump/new/i.db", "other/i.db"])
+def test_database_in_satdump_output_is_refused(tmp_path, role, db):
+    (tmp_path / "other" / "IMAGES").mkdir(parents=True)
+    s = _settings(tmp_path, db_path=tmp_path / db)
+    _refused(s, tmp_path, role, "SATDS_DB_PATH")
+
+
+@both_roles
+def test_neighboring_directories_are_accepted(tmp_path, role):
+    (tmp_path / "satdump" / "IMAGES").mkdir(parents=True)
+    data = tmp_path / "satdump-data"  # shares a name prefix, and does not exist yet
+    validate_settings(_settings(tmp_path, data_dir=data, db_path=data / "i.db"), role=role)
+    assert data.is_dir()
+
+
+@both_roles
+def test_commands_refuse_a_configuration_from_before_the_rename(
+    tmp_path, monkeypatch, capsys, role
+):
+    import uvicorn
+
+    from sat_datasite import cli, ingest
+    from sat_datasite.config import get_settings
+
+    (tmp_path / "IMAGES").mkdir()
+    monkeypatch.setenv("SATDS_DATA_DIR", str(tmp_path))  # SATDS_SATDUMP_DIR is not set
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: pytest.fail("web started"))
+    monkeypatch.setattr(ingest, "Ingestor", lambda *a, **kw: pytest.fail("ingest started"))
+    get_settings.cache_clear()
+    try:
+        assert cli.main([role]) == 2
+    finally:
+        get_settings.cache_clear()
+    err = capsys.readouterr().err
+    assert all(name in err for name in BOTH_DIRS)
+    assert _entries(tmp_path) == ["IMAGES"]
 
 
 # ------------------------------------------------------------------ retention period
@@ -87,24 +181,24 @@ def test_retention_unset_by_default(monkeypatch):
 def test_retention_period_must_be_at_least_a_day(tmp_path, monkeypatch, value, role):
     monkeypatch.setenv("SATDS_RETENTION_DAYS", value)
     s = _settings(tmp_path)
-    (s.data_dir / "IMAGES").mkdir()
+    (s.satdump_dir / "IMAGES").mkdir()
     with pytest.raises(ConfigError, match="SATDS_RETENTION_DAYS"):
         validate_settings(s, role=role)
 
 
-def test_retention_needs_a_writable_data_dir_for_ingest_only(tmp_path):
+def test_retention_needs_a_writable_satdump_dir_for_ingest_only(tmp_path):
     s = _settings(tmp_path, retention_days=30)
-    (s.data_dir / "IMAGES").mkdir()
+    (s.satdump_dir / "IMAGES").mkdir()
     validate_settings(s, role="ingest")  # writable: fine
-    s.data_dir.chmod(0o500)
+    s.satdump_dir.chmod(0o500)
     try:
         with pytest.raises(ConfigError, match="SATDS_RETENTION_DAYS.*not writable"):
             validate_settings(s, role="ingest")
         validate_settings(s, role="web")  # web never deletes
-        # Without a period, a read-only data directory is fine for ingest too.
+        # Without a period, a read-only SatDump directory is fine for ingest too.
         validate_settings(_settings(tmp_path), role="ingest")
     finally:
-        s.data_dir.chmod(0o700)
+        s.satdump_dir.chmod(0o700)
 
 
 # ---------------------------------------------------------------- EMWIN text settings
@@ -140,7 +234,7 @@ def test_text_national_off(monkeypatch):
 
 def _text_settings(tmp_path, regions):
     s = _settings(tmp_path, emwin_text_regions=regions)
-    (s.data_dir / "IMAGES").mkdir(exist_ok=True)
+    (s.satdump_dir / "IMAGES").mkdir(exist_ok=True)
     return s
 
 
@@ -182,7 +276,7 @@ def test_local_office_parsed(monkeypatch, value):
 
 def _office_settings(tmp_path, office):
     s = _settings(tmp_path, emwin_text_local_office=office)
-    (s.data_dir / "IMAGES").mkdir(exist_ok=True)
+    (s.satdump_dir / "IMAGES").mkdir(exist_ok=True)
     return s
 
 
@@ -208,10 +302,10 @@ def test_web_command_exits_on_a_malformed_local_office(tmp_path, monkeypatch, ca
     from sat_datasite import cli
     from sat_datasite.config import get_settings
 
-    (tmp_path / "data").mkdir()
+    (tmp_path / "satdump").mkdir()
+    monkeypatch.setenv("SATDS_SATDUMP_DIR", str(tmp_path / "satdump"))
     monkeypatch.setenv("SATDS_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setenv("SATDS_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setenv("SATDS_DB_PATH", str(tmp_path / "cache" / "i.db"))
+    monkeypatch.setenv("SATDS_DB_PATH", str(tmp_path / "data" / "i.db"))
     monkeypatch.setenv("SATDS_EMWIN_TEXT_LOCAL_OFFICE", "Knoxville")
     monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: pytest.fail("web started"))
     get_settings.cache_clear()
@@ -259,7 +353,7 @@ def test_malformed_text_max_age_reads_as_the_default(monkeypatch):
 
 def _max_age_settings(tmp_path, value):
     s = _settings(tmp_path, emwin_text_max_age_hours=value)
-    (s.data_dir / "IMAGES").mkdir(exist_ok=True)
+    (s.satdump_dir / "IMAGES").mkdir(exist_ok=True)
     return s
 
 
@@ -311,10 +405,10 @@ def test_web_command_exits_on_a_malformed_text_max_age(tmp_path, monkeypatch, ca
     from sat_datasite import cli
     from sat_datasite.config import get_settings
 
-    (tmp_path / "data").mkdir()
+    (tmp_path / "satdump").mkdir()
+    monkeypatch.setenv("SATDS_SATDUMP_DIR", str(tmp_path / "satdump"))
     monkeypatch.setenv("SATDS_DATA_DIR", str(tmp_path / "data"))
-    monkeypatch.setenv("SATDS_CACHE_DIR", str(tmp_path / "cache"))
-    monkeypatch.setenv("SATDS_DB_PATH", str(tmp_path / "cache" / "i.db"))
+    monkeypatch.setenv("SATDS_DB_PATH", str(tmp_path / "data" / "i.db"))
     monkeypatch.setenv("SATDS_EMWIN_TEXT_MAX_AGE_HOURS", "36h")
     monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: pytest.fail("web started"))
     get_settings.cache_clear()

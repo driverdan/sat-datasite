@@ -180,7 +180,7 @@ def parse_l2_file(filename: str) -> ProductName | None:
     )
 
 
-# Walk roots under the data directory and the filename parser each one accepts.
+# Walk roots under the SatDump directory and the filename parser each one accepts.
 ROOT_PARSERS = {"IMAGES": parse_image_file, "L2": parse_l2_file}
 
 

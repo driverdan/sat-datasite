@@ -16,7 +16,7 @@ Design notes (see openspec design D3-D7):
   and records the station, the message time and the first group of readings.
 - With a retention period set, a daily prune deletes expired SatDump output and removes its
   own index rows and derivatives, so the guard never sees those deletions (change
-  add-retention-prune). It is the only code that deletes from the data directory.
+  add-retention-prune). It is the only code that deletes from the SatDump directory.
 """
 
 from __future__ import annotations
@@ -199,7 +199,7 @@ def _scandir(path: Path) -> list[os.DirEntry] | None:
 
 
 def walk(
-    data_dir: Path,
+    satdump_dir: Path,
     *,
     text: bool = False,
     text_known: frozenset[str] | set[str] = frozenset(),
@@ -218,14 +218,14 @@ def walk(
     """
     result = WalkResult(text_walked=text)
     for root_name, parse in ROOT_PARSERS.items():
-        root = data_dir / root_name
+        root = satdump_dir / root_name
         if not root.is_dir():
             continue  # a missing IMAGES/ is reported by walk_and_index
         _walk_root(root, root_name, parse, result)
-    emwin = data_dir / EMWIN_ROOT
+    emwin = satdump_dir / EMWIN_ROOT
     if emwin.is_dir():  # optional, like L2/
         _walk_emwin(emwin, result, text, text_known, text_census)
-    dcs_dir = data_dir / DCS_ROOT
+    dcs_dir = satdump_dir / DCS_ROOT
     if dcs_dir.is_dir():  # optional too
         _walk_dcs(dcs_dir, result, dcs_known)
     return result
@@ -283,7 +283,7 @@ def _add_text_file(
     if rel in known:
         return  # read already: bulletins arrive whole, so it is not stat'ed again
     if entry.is_symlink():
-        # The target is not stat'ed: it may be outside the data directory, and nothing about
+        # The target is not stat'ed: it may be outside the SatDump directory, and nothing about
         # it belongs in the index. The read step checks containment before opening it.
         result.text_files[rel] = TextFile(rel, 0, 0, name)
         return
@@ -410,12 +410,12 @@ def process_pool_factory(workers: int) -> Executor:
 def read_contained(real_root: str, rel: str, max_bytes: int) -> bytes:
     """A source file's bytes, for the read steps of this process.
 
-    Raises for a path that resolves outside the data directory, without opening it, and
+    Raises for a path that resolves outside the SatDump directory, without opening it, and
     for a file larger than ``max_bytes``.
     """
     real = os.path.realpath(os.path.join(real_root, rel))
     if not real.startswith(real_root + os.sep):
-        raise ValueError("resolves outside the data directory")
+        raise ValueError("resolves outside the SatDump directory")
     with open(real, "rb") as fh:
         raw = fh.read(max_bytes + 1)
     if len(raw) > max_bytes:
@@ -483,8 +483,8 @@ class Ingestor:
         self.clock = clock
         self.executor_factory = executor_factory or process_pool_factory
         self.job_fn = job_fn
+        self.satdump_dir = settings.satdump_dir
         self.data_dir = settings.data_dir
-        self.cache_dir = settings.cache_dir
         self.conn = db.connect(settings.db_path)
         db.migrate(self.conn)
         self.executor: Executor | None = None
@@ -535,7 +535,7 @@ class Ingestor:
                 if f.endswith(".tmp"):
                     path.unlink(missing_ok=True)
                     removed_tmp += 1
-                elif str(path.relative_to(self.cache_dir)) not in known:
+                elif str(path.relative_to(self.data_dir)) not in known:
                     path.unlink(missing_ok=True)
                     removed_orphans += 1
         if removed_tmp or removed_orphans:
@@ -730,7 +730,7 @@ class Ingestor:
                     log.warning(
                         "delete guard: %d of %d indexed products are missing at the source "
                         "(more than SATDS_DELETE_GUARD_FRACTION=%s); not removing anything. "
-                        "Check the data mount, or raise SATDS_DELETE_GUARD_FRACTION for one run.",
+                        "Check the SatDump mount, or raise SATDS_DELETE_GUARD_FRACTION for one run.",
                         len(missing),
                         len(existing),
                         self.settings.delete_guard_fraction,
@@ -756,7 +756,7 @@ class Ingestor:
             raise
         # Row first, then files: an orphaned file is harmless and removed at next startup.
         for rel in files_to_delete:
-            (self.cache_dir / rel).unlink(missing_ok=True)
+            (self.data_dir / rel).unlink(missing_ok=True)
         return stats
 
     def _update_emwin(self, result: WalkResult, stats: PassStats) -> list[str]:
@@ -834,7 +834,7 @@ class Ingestor:
                 log.warning(
                     "delete guard: %d of %d indexed EMWIN images in %s/ are missing at the "
                     "source (more than SATDS_DELETE_GUARD_FRACTION=%s); not removing them. "
-                    "Check the data mount, or raise SATDS_DELETE_GUARD_FRACTION for one run.",
+                    "Check the SatDump mount, or raise SATDS_DELETE_GUARD_FRACTION for one run.",
                     len(rows),
                     indexed[d],
                     d,
@@ -916,7 +916,7 @@ class Ingestor:
             log.warning(
                 "delete guard: %d of %d indexed text bulletins in %s/ are missing at the "
                 "source (more than SATDS_DELETE_GUARD_FRACTION=%s); not removing them. "
-                "Check the data mount, or raise SATDS_DELETE_GUARD_FRACTION for one run.",
+                "Check the SatDump mount, or raise SATDS_DELETE_GUARD_FRACTION for one run.",
                 len(missing),
                 len(existing),
                 TEXT_DIR_REL,
@@ -968,9 +968,9 @@ class Ingestor:
             return 0
         regions = self.settings.emwin_text_region_set
         national = self.settings.emwin_text_national
-        real_root = os.path.realpath(self.data_dir)
+        real_root = os.path.realpath(self.satdump_dir)
         # Read everything first: the write lock is held only for the updates, never while
-        # waiting on the data directory (web's startup migrate() needs that lock too).
+        # waiting on the SatDump directory (web's startup migrate() needs that lock too).
         failed: list[tuple] = []
         done: list[tuple] = []
         for r in rows:
@@ -1020,7 +1020,7 @@ class Ingestor:
 
     @staticmethod
     def _read_bulletin(real_root: str, rel: str) -> bytes:
-        """A bulletin's bytes. Raises for a path outside the data directory, without opening it."""
+        """A bulletin's bytes. Raises for a path outside the SatDump directory, without opening it."""
         return read_contained(real_root, rel, EMWIN_TEXT_MAX_BYTES)
 
     # ---------------------------------------------------------- DCS gauge messages
@@ -1058,7 +1058,7 @@ class Ingestor:
                 stats.dcs_changed += 1
 
         if not existing:
-            return  # nothing indexed: a data directory with no DCS/ is not worth a word
+            return  # nothing indexed: a SatDump directory with no DCS/ is not worth a word
         if not result.dcs_listed:
             log.warning("%s/ is missing or unreadable; keeping its indexed messages", DCS_ROOT)
             return
@@ -1071,7 +1071,7 @@ class Ingestor:
             log.warning(
                 "delete guard: %d of %d indexed messages in %s/ are missing at the source "
                 "(more than SATDS_DELETE_GUARD_FRACTION=%s); not removing them. "
-                "Check the data mount, or raise SATDS_DELETE_GUARD_FRACTION for one run.",
+                "Check the SatDump mount, or raise SATDS_DELETE_GUARD_FRACTION for one run.",
                 len(missing),
                 len(existing),
                 DCS_ROOT,
@@ -1118,7 +1118,7 @@ class Ingestor:
                 rows += again
         if not rows:
             return 0
-        real_root = os.path.realpath(self.data_dir)
+        real_root = os.path.realpath(self.satdump_dir)
         # Read everything first, as read_text does: the write lock is held for the updates only.
         failed: list[tuple] = []
         done: list[tuple] = []
@@ -1240,7 +1240,7 @@ class Ingestor:
         ):
             job = Job(
                 product_id=r["id"],
-                src_path=str(self.data_dir / r["src_relpath"]),
+                src_path=str(self.satdump_dir / r["src_relpath"]),
                 src_mtime_ns=r["src_mtime_ns"],
                 out_dir=str(deriv / r["sat_slug"] / r["sector_slug"] / ts_slug(r["start_time"])),
                 key=r["key"],
@@ -1265,7 +1265,7 @@ class Ingestor:
             image_id = emwin_image_id(r["issued_time"], r["seq"])
             job = Job(
                 product_id=r["id"],
-                src_path=str(self.data_dir / r["src_relpath"]),
+                src_path=str(self.satdump_dir / r["src_relpath"]),
                 src_mtime_ns=r["src_mtime_ns"],
                 out_dir=str(deriv / "emwin" / r["key"] / image_id),
                 key=r["key"],
@@ -1398,7 +1398,7 @@ class Ingestor:
         row = self.conn.execute(
             f"SELECT src_mtime_ns FROM {table} WHERE id = ?", (job.product_id,)
         ).fetchone()
-        rels = {v: str(Path(p).relative_to(self.cache_dir)) for v, p in res.paths.items()}
+        rels = {v: str(Path(p).relative_to(self.data_dir)) for v, p in res.paths.items()}
         if row is None or row["src_mtime_ns"] != res.src_mtime_ns:
             # Product removed or source replaced while we worked: discard this output.
             for p in res.paths.values():
@@ -1432,14 +1432,14 @@ class Ingestor:
         """
         if not self.prune_due():
             return None
-        sel = retention.select_expired(self.data_dir, self.clock(), self.settings.retention_days)
+        sel = retention.select_expired(self.satdump_dir, self.clock(), self.settings.retention_days)
         if not sel.images_listed:
             if not self._prune_blocked_logged:
                 self._prune_blocked_logged = True
                 log.warning(
                     "prune: %s/IMAGES is missing, unreadable or a symbolic link; "
                     "not deleting anything until it can be listed",
-                    self.data_dir,
+                    self.satdump_dir,
                 )
             return PRUNE_BLOCKED
         self._prune_blocked_logged = False
@@ -1520,12 +1520,12 @@ class Ingestor:
         return PRUNE_DONE
 
     def _remove_derivatives(self, rows, stats: PruneStats) -> None:
-        """Unlink the rows' derivative files, then their cache directory if that emptied it."""
+        """Unlink the rows' derivative files, then their directory if that emptied it."""
         dirs: set[Path] = set()
         for row in rows:
             for rel in (row["thumb_relpath"], row["display_relpath"]):
                 if rel:
-                    path = self.cache_dir / rel
+                    path = self.data_dir / rel
                     path.unlink(missing_ok=True)
                     dirs.add(path.parent)
                     stats.derivatives += 1
@@ -1540,7 +1540,7 @@ class Ingestor:
             "FROM products p JOIN scans s ON s.id = p.scan_id WHERE s.dir_relpath = ?",
             (rel,),
         ).fetchall()
-        removed, failed = retention.remove_tree(self.data_dir / rel)
+        removed, failed = retention.remove_tree(self.satdump_dir / rel)
         stats.scan_files += removed
         if failed:
             self._prune_failed.add(rel)
@@ -1550,7 +1550,7 @@ class Ingestor:
             stats.scan_dirs += 1
         # Only a source that is known to be gone loses its row: a link that could not be
         # removed, or a file in a directory that cannot be read, still counts as present.
-        gone = [r for r in rows if retention.is_gone(self.data_dir / r["src_relpath"])]
+        gone = [r for r in rows if retention.is_gone(self.satdump_dir / r["src_relpath"])]
         self.conn.execute("BEGIN IMMEDIATE")
         try:
             for row in gone:
@@ -1570,7 +1570,7 @@ class Ingestor:
 
     def _prune_file(self, f: retention.ExpiredFile, stats: PruneStats, warnings: list[str]) -> None:
         """Delete one expired flat file and, when it is indexed, its row and derivatives."""
-        if not retention.remove_file(self.data_dir / f.relpath):
+        if not retention.remove_file(self.satdump_dir / f.relpath):
             self._prune_failed.add(f.relpath)
             stats.failed += 1
             warnings.append(f.relpath)
@@ -1610,9 +1610,9 @@ class Ingestor:
         for row in rows:
             d = row["dir_relpath"]
             if d not in listable:
-                path = self.data_dir / d
+                path = self.satdump_dir / d
                 listable[d] = path.is_dir() and not path.is_symlink()
-            if listable[d] and retention.is_gone(self.data_dir / row["src_relpath"]):
+            if listable[d] and retention.is_gone(self.satdump_dir / row["src_relpath"]):
                 gone.append(row)
         for row in gone:
             self.conn.execute("DELETE FROM emwin_images WHERE id = ?", (row["id"],))
@@ -1621,7 +1621,7 @@ class Ingestor:
 
     def _prune_orphaned_text_rows(self, sel: retention.Selection, stats: PruneStats) -> None:
         """The same for ``emwin_text``: expired rows whose file an interrupted prune deleted."""
-        folder = self.data_dir / TEXT_DIR_REL
+        folder = self.satdump_dir / TEXT_DIR_REL
         if not folder.is_dir() or folder.is_symlink():
             return
         gone = [
@@ -1629,7 +1629,7 @@ class Ingestor:
             for row in self.conn.execute(
                 "SELECT id, src_relpath FROM emwin_text WHERE issued_time < ?", (sel.cutoff_iso,)
             ).fetchall()
-            if retention.is_gone(self.data_dir / row["src_relpath"])
+            if retention.is_gone(self.satdump_dir / row["src_relpath"])
         ]
         self.conn.executemany("DELETE FROM emwin_text WHERE id = ?", gone)
         stats.emwin_text += len(gone)
@@ -1664,7 +1664,7 @@ class Ingestor:
         if self._dir_has_rows(d):
             return
         try:
-            os.rmdir(self.data_dir / d.relpath)
+            os.rmdir(self.satdump_dir / d.relpath)
         except OSError as exc:
             # Gained an entry or vanished since the listing: expected, not a failure.
             if exc.errno in (errno.ENOTEMPTY, errno.EEXIST, errno.ENOENT):
@@ -1687,7 +1687,7 @@ class Ingestor:
         census = Counter() if text_on and not self._text_census_logged else None
         dcs_rows = self.load_dcs_rows()
         result = walk(
-            self.data_dir,
+            self.satdump_dir,
             dcs_known={rel for rel, r in dcs_rows.items() if r["status"] == "ready"},
             text=text_on,
             text_known={
@@ -1697,7 +1697,7 @@ class Ingestor:
         )
         self.last_walk = result
         if not result.images_ok:
-            log.warning("cannot list %s/IMAGES; skipping this pass", self.data_dir)
+            log.warning("cannot list %s/IMAGES; skipping this pass", self.satdump_dir)
         stats = self.update_index(result, text_rows, dcs_rows)
         if census is not None and TEXT_DIR_REL in result.listed_emwin_dirs:
             self._log_text_census(census)
