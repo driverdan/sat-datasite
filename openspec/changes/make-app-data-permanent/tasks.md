@@ -33,9 +33,9 @@ Groups 1 and 2 must stay in this order, and group 1 must be finished before grou
 
 ## 6. Move the current deployment
 
-- [ ] 6.1 Set `SATDS_DATA_PATH=./data` in `.env` while `data/` doesn't exist yet. Note the number of ready rows in `products` and `emwin_images`, run `docker compose build` and `docker compose down`, then `docker compose up -d`. Verify that Compose refuses to start and does not create the directory, then run `docker compose down` again.
-- [ ] 6.2 Create `data/` and copy the old volume's content into it with the command in the design's migration plan. Verify, before starting anything, that `index.sqlite3` is there and that the number of files matches the volume's.
-- [ ] 6.3 Run `docker compose up -d`. Verify that both services become healthy, that the first pass reports only files that arrived during the move as new and no mass removal, that the ready counts are not far from those noted, and that the overview, an older image, an original and `/dcs/` load.
+- [x] 6.1 Set `SATDS_DATA_PATH=./data` in `.env` while `data/` doesn't exist yet. Note the number of ready rows in `products` and `emwin_images`, run `docker compose build` and `docker compose down`, then `docker compose up -d`. Verify that Compose refuses to start and does not create the directory, then run `docker compose down` again.
+- [x] 6.2 Create `data/` and copy the old volume's content into it with the command in the design's migration plan. Verify, before starting anything, that `index.sqlite3` is there and that the number of files matches the volume's.
+- [x] 6.3 Run `docker compose up -d`. Verify that both services become healthy, that the first pass reports only files that arrived during the move as new and no mass removal, that the ready counts are not far from those noted, and that the overview, an older image, an original and `/dcs/` load.
 
 ## Workflow follow-up
 
