@@ -7,7 +7,7 @@ Discovers GOES image files written by SatDump, records their metadata in an inde
 ## Requirements
 
 ### Requirement: Scan discovery
-The system SHALL discover image scans under `IMAGES/<satellite>/<sector>/<YYYY-MM-DD_HH-MM-SS>/` and, when it exists, under `L2/<satellite>/<sector>/<YYYY-MM-DD_HH-MM-SS>/` in the configured data directory. It SHALL take the satellite, the sector and the UTC scan start time from the path. It SHALL ignore entries that do not match this layout, including the `Unknown` satellite directory and files directly under `IMAGES/` or `L2/`. A missing `L2/` directory SHALL NOT be an error.
+The system SHALL discover image scans under `IMAGES/<satellite>/<sector>/<YYYY-MM-DD_HH-MM-SS>/` and, when it exists, under `L2/<satellite>/<sector>/<YYYY-MM-DD_HH-MM-SS>/` in the configured SatDump directory. It SHALL take the satellite, the sector and the UTC scan start time from the path. It SHALL ignore entries that do not match this layout, including the `Unknown` satellite directory and files directly under `IMAGES/` or `L2/`. A missing `L2/` directory SHALL NOT be an error.
 
 #### Scenario: New full-disk scan discovered
 - **WHEN** the directory `IMAGES/GOES-19/Full Disk/2026-12-11_14-50-20/` appears and contains a fully written image file
@@ -22,7 +22,7 @@ The system SHALL discover image scans under `IMAGES/<satellite>/<sector>/<YYYY-M
 - **THEN** both products are indexed for GOES-19 Full Disk at `2026-12-11T14:00:20Z`, and neither replaces the other
 
 #### Scenario: No L2 directory
-- **WHEN** the data directory contains `IMAGES/` but no `L2/`
+- **WHEN** the SatDump directory contains `IMAGES/` but no `L2/`
 - **THEN** ingest runs normally and logs no error about `L2/`
 
 #### Scenario: Non-conforming entries ignored
@@ -94,7 +94,7 @@ Every ingest pass SHALL detect new and changed product files in all known scan d
 - **THEN** new derivatives are generated from it and the old derivatives are removed
 
 ### Requirement: Web derivatives
-For each ingested product the system SHALL generate a thumbnail and a display-size image in the configured cache directory. Each derivative SHALL have its longest edge no larger than the configured size for that variant, and no larger than the original. The system SHALL never create, modify or move files in the data directory, and SHALL delete from it only as the retention capability specifies, when a retention period is configured.
+For each ingested product the system SHALL generate a thumbnail and a display-size image in the configured data directory. Each derivative SHALL have its longest edge no larger than the configured size for that variant, and no larger than the original. The system SHALL never create, modify or move files in the SatDump directory, and SHALL delete from it only as the retention capability specifies, when a retention period is configured.
 
 #### Scenario: Large source downscaled
 - **WHEN** a 5424×5424 full-disk PNG is ingested
@@ -105,12 +105,12 @@ For each ingested product the system SHALL generate a thumbnail and a display-si
 - **THEN** the display image is no larger than 500×500
 
 #### Scenario: Read-only source
-- **WHEN** the data directory is mounted read-only and no retention period is configured
+- **WHEN** the SatDump directory is mounted read-only and no retention period is configured
 - **THEN** ingest runs without errors
 
 #### Scenario: Writable source with retention off
-- **WHEN** the data directory is writable, no retention period is configured, and ingest processes the whole archive
-- **THEN** no file or directory in the data directory is created, changed or deleted
+- **WHEN** the SatDump directory is writable, no retention period is configured, and ingest processes the whole archive
+- **THEN** no file or directory in the SatDump directory is created, changed or deleted
 
 ### Requirement: Interrupted processing is recoverable
 An interruption of ingest at any point, such as a stop, crash or out-of-memory kill, SHALL NOT leave a product visible with a missing or partially written derivative. Products that were in progress SHALL be processed again on the next run.
@@ -120,10 +120,10 @@ An interruption of ingest at any point, such as a stop, crash or out-of-memory k
 - **THEN** that product is not visible until it is reprocessed, and afterwards its derivatives are complete and valid
 
 ### Requirement: Archive backfill
-On startup the system SHALL index files that exist in the data directory but are not yet in the index, newest scan first, while still picking up new files as they arrive. Restarting SHALL NOT reprocess products that are already indexed and unchanged.
+On startup the system SHALL index files that exist in the SatDump directory but are not yet in the index, newest scan first, while still picking up new files as they arrive. Restarting SHALL NOT reprocess products that are already indexed and unchanged.
 
 #### Scenario: First run on existing archive
-- **WHEN** the app starts with an empty index and a data directory holding weeks of scans
+- **WHEN** the app starts with an empty index and a SatDump directory holding weeks of scans
 - **THEN** the newest scans become viewable first, and older scans are indexed progressively
 
 #### Scenario: Restart
@@ -134,14 +134,14 @@ On startup the system SHALL index files that exist in the data directory but are
 When a product's source file no longer exists, the system SHALL remove it from the index and delete its derivatives. A scan with no remaining products SHALL be removed.
 
 #### Scenario: Source deleted by external retention
-- **WHEN** an old scan directory is deleted from the data directory
-- **THEN** on a later pass the scan no longer appears in the viewer and its cached derivatives are removed
+- **WHEN** an old scan directory is deleted from the SatDump directory
+- **THEN** on a later pass the scan no longer appears in the viewer and its derivatives are removed
 
-### Requirement: Protection against a missing or empty data mount
+### Requirement: Protection against a missing or empty SatDump mount
 The system SHALL NOT remove any index entries from a root (`IMAGES/` or `L2/`) during a pass in which that root, or the satellite or sector directory holding them in that root, is missing or cannot be listed. It SHALL also skip removal and log a warning when the pass would remove more than a configurable fraction of indexed products.
 
 #### Scenario: Empty mount with populated index
-- **WHEN** the data directory is replaced by an empty directory while the index holds thousands of products
+- **WHEN** the SatDump directory is replaced by an empty directory while the index holds thousands of products
 - **THEN** no products or derivatives are removed, and a warning is logged
 
 #### Scenario: L2 directory disappears
