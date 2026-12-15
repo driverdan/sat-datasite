@@ -205,7 +205,7 @@ def test_status_api_hides_upstream(app_client, respx_mock):
 def _emwin_db(tmp_path):
     from tests.conftest import make_settings as _ms
 
-    settings = _ms(tmp_path, tmp_path / "data")
+    settings = _ms(tmp_path, tmp_path / "satdump")
     conn = db.connect(settings.db_path)
     db.migrate(conn)
     return settings, conn

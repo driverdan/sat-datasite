@@ -63,7 +63,7 @@ def truncate_half(path: Path, mtime: float = OLD_MTIME) -> Path:
     return path
 
 
-# EMWIN fixture files (design D8 of add-emwin-images), relative to the data root.
+# EMWIN fixture files (design D8 of add-emwin-images), relative to the SatDump directory.
 EMWIN_NWS = "EMWIN/NWS"
 RADALLAK_A = "Z_QABA00KWBC200915_C_KWIN_20261120211529_002138-3-RADALLAK.GIF"
 RADALLAK_B = "Z_QABA00KWBC200915_C_KWIN_20261120211529_002141-3-RADALLAK.GIF"
@@ -105,7 +105,7 @@ def build_tree(base: Path) -> DataTree:
       2026-12-11_10-00-20: band 13 (L), False Color (RGBA), product.cbor
       2026-12-11_10-10-20: band 2, band 7 + _1 duplicate, Clean Longwave IR (Transparent) (RGB)
       2026-12-11_10-20-20: band 13 truncated (corrupt)
-      2026-12-11_10-30-20: band 14 symlinked to a file outside the data root
+      2026-12-11_10-30-20: band 14 symlinked to a file outside the SatDump directory
       not-a-scan/: junk
     GOES-19/Mesoscale 1/2026-12-11_10-05-25: band 2 (500x500), Day Cloud Convection (RGBA 500x500)
     GOES-18/Full Disk/2026-12-11_09-50-21: band 13
@@ -121,7 +121,7 @@ def build_tree(base: Path) -> DataTree:
     EMWIN/NWS: RADALLAK collision pair (same KWIN time, seq 002138 and 002141), RADALLHI
                (palette with transparency), RADREFUS truncated, IMGFNT00 and IMGFNT06 (one
                product, ``imgfnt``), unknown ABCDEFUS (RGBA PNG), a RADALLAK symlink that
-               escapes the data root, and notes.bin (ignored)
+               escapes the SatDump directory, and notes.bin (ignored)
     EMWIN/GOES: G10FDIUS (RGB JPG)
     EMWIN/Text: one bulletin (ignored)
     IMAGES/20261120120000-pac24_latestBW.lrit.gif (LRIT chart; abc.lrit.gif stays ignored)
@@ -130,7 +130,7 @@ def build_tree(base: Path) -> DataTree:
     Visible: 6 products in 5 subjects (Radar: radallak, radallhi; Satellite: g10fdius;
     Surface analysis: imgfnt; Marine: lrit-pac24; Other: abcdefus).
     """
-    root = base / "data"
+    root = base / "satdump"
     images = root / "IMAGES"
     outside = base / "outside"
     t = DataTree(root, images, outside)
@@ -220,7 +220,7 @@ def add_old_data(t: DataTree) -> DataTree:
     """Add entries dated 2026-11-01 to a build_tree() tree, for retention tests.
 
     Sets every directory's mtime to RETAIN_NOW. Adds 5 product files (4 in IMAGES/: band 13, False Color, a band 14 link that escapes
-    the data root, Mesoscale 2 band 2; 1 in L2/: TPW), 3 EMWIN images in a new Meteosat
+    the SatDump directory, Mesoscale 2 band 2; 1 in L2/: TPW), 3 EMWIN images in a new Meteosat
     folder (2 old, 1 new), 1 old LRIT chart and 1 old text bulletin. build_tree()'s own
     counts are unchanged.
     """
@@ -311,7 +311,7 @@ def add_text_bulletins(t: DataTree) -> DataTree:
       SWODY1US  national, with a headline        PMDSPDMD  national with a state suffix
       SWOWKCUS  ``LAZ000`` (zoned, US suffix)    NPWINDIN  two at one KWIN time (seq 500111/500115)
       PNSINDIN  ``INZ``, markup in the body      LSRINDIN  no zones, bytes that are not UTF-8
-      RERINDIN  larger than 1 MiB (error)        WSWINDIN  symlink out of the data root (error)
+      RERINDIN  larger than 1 MiB (error)        WSWINDIN  symlink out of the SatDump directory (error)
 
     With regions=IN and national on: 8 ready (TXT_READY_IN), 7 hidden (TXT_HIDDEN_IN),
     2 error (TXT_ERROR).
@@ -655,7 +655,7 @@ def add_dcs_messages(t: DataTree) -> DataTree:
     - ``DCS_HUNTER`` (``HK``): one message on 2026-11-10. Not listed.
     - ``DCS_FUTURE``: one message on 2026-12-12, after ``RETAIN_NOW``. Not listed.
     - ``DCS_TRUNCATED``: half a JSON document (an ``error`` row).
-    - ``DCS_LINK``: a symlink to a valid message outside the data root (an ``error`` row,
+    - ``DCS_LINK``: a symlink to a valid message outside the SatDump directory (an ``error`` row,
       never opened; its value would be 77.77).
     - ``notes.txt``: not indexed.
     """
@@ -732,11 +732,11 @@ def tree(tmp_path) -> DataTree:
     return build_tree(tmp_path)
 
 
-def make_settings(tmp_path: Path, data_dir: Path, **overrides) -> Settings:
+def make_settings(tmp_path: Path, satdump_dir: Path, **overrides) -> Settings:
     base = dict(
-        data_dir=data_dir,
-        cache_dir=tmp_path / "cache",
-        db_path=tmp_path / "cache" / "index.sqlite3",
+        satdump_dir=satdump_dir,
+        data_dir=tmp_path / "data",
+        db_path=tmp_path / "data" / "index.sqlite3",
         thumb_size=32,
         display_size=128,
         ingest_workers=2,

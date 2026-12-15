@@ -1,4 +1,5 @@
-# sat-datasite: web + ingest from one image. Copy .env.example to .env and set SATDUMP_OUTPUT.
+# sat-datasite: web + ingest from one image. Copy .env.example to .env, set
+# SATDUMP_OUTPUT, and create the data directory (SATDS_DATA_PATH).
 x-app: &app
   image: sat-datasite:latest
   build:
@@ -17,18 +18,23 @@ x-app: &app
     # silently mounting an empty directory.
     - type: bind
       source: ${SATDUMP_OUTPUT:?set SATDUMP_OUTPUT in .env to the SatDump output directory}
+      target: /satdump
+      bind:
+        create_host_path: false
+    # The app's permanent data: the index and the derivatives. A host directory, so that no
+    # Docker volume command deletes it. It must exist, like the one above.
+    - type: bind
+      source: ${SATDS_DATA_PATH:?set SATDS_DATA_PATH in .env to the directory for the app's data}
       target: /data
       bind:
         create_host_path: false
-    - type: volume
-      source: satds-cache
-      target: /cache
 
 x-paths: &paths
-  # Fixed in-container paths; override the host side with SATDUMP_OUTPUT instead.
+  # Fixed in-container paths; set the host side with SATDUMP_OUTPUT and
+  # SATDS_DATA_PATH instead.
+  SATDS_SATDUMP_DIR: /satdump
   SATDS_DATA_DIR: /data
-  SATDS_CACHE_DIR: /cache
-  SATDS_DB_PATH: /cache/index.sqlite3
+  SATDS_DB_PATH: /data/index.sqlite3
 
 services:
   web:
@@ -65,6 +71,3 @@ services:
       timeout: 10s
       retries: 3
       start_period: 120s
-
-volumes:
-  satds-cache:

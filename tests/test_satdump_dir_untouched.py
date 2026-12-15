@@ -1,4 +1,4 @@
-"""The data directory is SatDump's archive: only the retention prune may delete from it."""
+"""The SatDump directory is SatDump's archive: only the retention prune may delete from it."""
 
 from fastapi.testclient import TestClient
 
@@ -15,7 +15,7 @@ from tests.test_readme import ROUTE_EXAMPLES
 from tests.test_web import FakeStatus, ingest
 
 
-def test_web_never_changes_the_data_directory(settings, tree):
+def test_web_never_changes_the_satdump_directory(settings, tree):
     add_text_bulletins(tree)
     add_dcs_messages(tree)
     ingest(settings)
@@ -39,13 +39,13 @@ def test_web_never_changes_the_data_directory(settings, tree):
     assert snapshot(tree.root) == before
 
 
-def test_ingest_without_retention_never_changes_the_data_directory(settings, tree):
+def test_ingest_without_retention_never_changes_the_satdump_directory(settings, tree):
     before = snapshot(tree.root)
     ingest(settings)
     assert snapshot(tree.root) == before
 
 
-def test_text_ingest_and_pages_never_change_the_data_directory(tmp_path, tree):
+def test_text_ingest_and_pages_never_change_the_satdump_directory(tmp_path, tree):
     """Reading bulletins (every wanted name, whatever the regions) and serving them."""
     add_text_bulletins(tree)
     settings = make_settings(tmp_path, tree.root, emwin_text_regions="IN")
@@ -63,7 +63,7 @@ def test_text_ingest_and_pages_never_change_the_data_directory(tmp_path, tree):
     assert snapshot(tree.root) == before
 
 
-def test_dcs_ingest_never_changes_the_data_directory(settings, tree):
+def test_dcs_ingest_never_changes_the_satdump_directory(settings, tree):
     """Reading every message file, twice over, with the read-again step in between."""
     add_dcs_messages(tree)
     before = snapshot(tree.root)

@@ -178,7 +178,7 @@ def test_images_missing_selects_nothing(old):
 
 
 def test_archive_with_no_scans_selects_nothing(tmp_path):
-    root = tmp_path / "data"
+    root = tmp_path / "satdump"
     (root / "IMAGES").mkdir(parents=True)
     met = root / METEOSAT
     met.mkdir(parents=True)
@@ -296,7 +296,7 @@ def test_stale_empty_directories(old):
 
 
 def test_empty_satellite_directory_and_roots(tmp_path):
-    root = tmp_path / "data"
+    root = tmp_path / "satdump"
     write_png(root / "IMAGES/GOES-19/Full Disk/2026-12-11_10-00-20/G19_13_20261211T100020Z.png")
     (root / "IMAGES/GOES-18").mkdir()
     (root / "L2").mkdir()

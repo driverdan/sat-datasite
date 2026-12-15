@@ -23,12 +23,12 @@ COPY README.md ./
 COPY src ./src
 RUN uv sync --frozen --no-dev
 
-# Non-root app user. /cache is created and owned by it, so a new named volume
-# mounted there inherits this ownership.
+# Non-root app user. /data (the app's own data) is created and owned by it; Compose mounts a
+# host directory there. /satdump is the mount point of SatDump's output.
 RUN groupadd --gid "${GID}" app \
     && useradd --uid "${UID}" --gid "${GID}" --no-create-home --shell /usr/sbin/nologin app \
-    && mkdir -p /cache /data \
-    && chown app:app /cache
+    && mkdir -p /data /satdump \
+    && chown app:app /data
 
 USER app
 EXPOSE 8000

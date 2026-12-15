@@ -1,6 +1,6 @@
 """Retention: decide which SatDump output is past the retention period, and delete it.
 
-Selection (``select_expired``) is a pure listing of the data directory: no database, no
+Selection (``select_expired``) is a pure listing of the SatDump directory: no database, no
 deletion. The ingest process applies the result (``Ingestor.prune_if_due``), because only it
 may write to the index. See openspec change add-retention-prune, design D3-D6 and D11.
 
@@ -94,7 +94,7 @@ def _is_real_dir(entry: os.DirEntry) -> bool:
     return entry.is_dir(follow_symlinks=False)
 
 
-def select_expired(data_dir: Path, now: float, retention_days: float) -> Selection:
+def select_expired(satdump_dir: Path, now: float, retention_days: float) -> Selection:
     """List what is older than ``retention_days``, measured as the module docstring says."""
     sel = Selection()
     scans: list[tuple[datetime, str]] = []  # every scan dir of every root
@@ -108,7 +108,7 @@ def select_expired(data_dir: Path, now: float, retention_days: float) -> Selecti
             empties.append(EmptyDir(rel, "other", root_name))
 
     for root_name in ROOT_PARSERS:
-        root = data_dir / root_name
+        root = satdump_dir / root_name
         if not _real_dir(root):
             continue
         sats = _list(str(root))
@@ -171,7 +171,7 @@ def select_expired(data_dir: Path, now: float, retention_days: float) -> Selecti
         (iso, rel, "emwin_images") for iso, rel in lrit if iso < cutoff_iso
     ]
 
-    emwin = data_dir / EMWIN_ROOT
+    emwin = satdump_dir / EMWIN_ROOT
     folders = _list(str(emwin)) if _real_dir(emwin) else None
     for folder in folders or []:
         if not _is_real_dir(folder):
@@ -206,7 +206,7 @@ def select_expired(data_dir: Path, now: float, retention_days: float) -> Selecti
     cutoff_ts = sel.cutoff.timestamp()
     for d in empties:
         try:
-            mtime = os.stat(data_dir / d.relpath, follow_symlinks=False).st_mtime
+            mtime = os.stat(satdump_dir / d.relpath, follow_symlinks=False).st_mtime
         except OSError:
             continue
         if mtime < cutoff_ts:

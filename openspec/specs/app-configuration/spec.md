@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Defines how the application is configured and deployed: environment-variable settings with defaults, and a containerized deployment that mounts SatDump output read-write (so that retention can delete from it) and keeps its index and cache on a persistent volume.
+Defines how the application is configured and deployed: environment-variable settings with defaults, and a containerized deployment that mounts SatDump output read-write (so that retention can delete from it) and keeps the system's own permanent data, the index and the derivatives, in a required host directory.
 
 ## Requirements
 

@@ -5,4 +5,4 @@
 openspec
 tests
 .env
-cache
+data

@@ -6,7 +6,7 @@ A web viewer for GOES imagery decoded by [SatDump](https://github.com/SatDump/Sa
 
 It has two processes, built from one Docker image:
 
-- **ingest** watches the SatDump output directory. It indexes image products (`IMAGES/`) and, when present, Level 2 derived products (`L2/`: cloud top height and temperature, stability, precipitable water, sea and land surface temperature) in SQLite, and writes web-sized WebP derivatives to a cache volume. It also indexes EMWIN images and text bulletins (`EMWIN/`) and DCS gauge messages (`DCS/`). It never changes the SatDump output, except to delete what is older than the [retention period](#retention) when you set one. Derived products are 8-bit grayscale data, so their derivatives are colorized with SatDump's color tables (vendored in `src/sat_datasite/web/static/lut/`, GPL-3.0; see the `NOTICE` there).
+- **ingest** watches the SatDump output directory. It indexes image products (`IMAGES/`) and, when present, Level 2 derived products (`L2/`: cloud top height and temperature, stability, precipitable water, sea and land surface temperature) in SQLite, and writes web-sized WebP derivatives to the [data directory](#application-data). It also indexes EMWIN images and text bulletins (`EMWIN/`) and DCS gauge messages (`DCS/`). It never changes the SatDump output, except to delete what is older than the [retention period](#retention) when you set one. Derived products are 8-bit grayscale data, so their derivatives are colorized with SatDump's color tables (vendored in `src/sat_datasite/web/static/lut/`, GPL-3.0; see the `NOTICE` there).
 - **web** serves the pages, the image files and a JSON API. It also shows live receiver status from SatDump's built-in HTTP server.
 
 ## Configuration
@@ -16,9 +16,9 @@ All settings are environment variables with the `SATDS_` prefix.
 <!-- settings-table:start -->
 | Variable | Default | Meaning |
 |---|---|---|
-| `SATDS_DATA_DIR` | `/data` | SatDump output directory (the one that contains `IMAGES/` and, optionally, `L2/`). Mounted read-write so that retention can delete from it; nothing is ever created or changed there. |
-| `SATDS_CACHE_DIR` | `/cache` | Writable directory for derivatives (`<cache>/derivatives`). |
-| `SATDS_DB_PATH` | `/cache/index.sqlite3` | SQLite index database. |
+| `SATDS_SATDUMP_DIR` | `/satdump` | SatDump output directory (the one that contains `IMAGES/` and, optionally, `L2/`). Mounted read-write so that retention can delete from it; nothing is ever created or changed there. |
+| `SATDS_DATA_DIR` | `/data` | The app's own [permanent data](#application-data): the index and the derivatives (`<data>/derivatives`). The app refuses to start if this is SatDump's output, or if either directory is inside the other. |
+| `SATDS_DB_PATH` | `/data/index.sqlite3` | SQLite index database. Can't be in the SatDump directory. |
 | `SATDS_SATDUMP_STATUS_URL` | `http://host.docker.internal:8080/api` | SatDump `--http_server` status endpoint. Never shown to clients. |
 | `SATDS_HOST` | `0.0.0.0` | Web server listen address. |
 | `SATDS_PORT` | `8000` | Web server listen port. |
@@ -44,7 +44,7 @@ All settings are environment variables with the `SATDS_` prefix.
 
 ## Pages and API
 
-URLs use natural keys only (satellite, sector, scan time, product), so they stay valid after the index is rebuilt. Slugs are lowercase with hyphens, for example `goes-19` and `full-disk`. Scan times use the form `20261211T145020Z`.
+URLs use natural keys only (satellite, sector, scan time, product), never internal IDs. Slugs are lowercase with hyphens, for example `goes-19` and `full-disk`. Scan times use the form `20261211T145020Z`.
 
 <!-- routes-table:start -->
 URLs name the product first and the scan time last. `{key}` is a product key such as `band-13`, `abi-false-color` or `tpw`. `{ts}` is the scan start time, as in `20261211T100020Z`.
@@ -95,14 +95,17 @@ Product keys are `band-<n>` for single ABI bands. For composites, the key is a s
 
 You need Docker with Compose v2.24 or newer, and SatDump running on the same host with `--http_server 0.0.0.0:8080`.
 
-1. Create the env file and point it at the SatDump output directory, as an absolute path:
+1. Create the env file and the data directory, and point the env file at the SatDump output directory, as an absolute path:
 
    ```sh
    cp .env.example .env
+   mkdir data
    # edit .env: SATDUMP_OUTPUT=/home/<you>/live_output, and optionally SATDS_PORT
    ```
 
-   If `SATDUMP_OUTPUT` is unset or the path doesn't exist, Compose refuses to start. It never mounts an empty directory in its place. Set `APP_UID`/`APP_GID` to a user that can read the SatDump files (default 1000).
+   `SATDS_DATA_PATH` in `.env` is the host directory for the app's own data, `./data` by default in `.env.example`. It must be outside the SatDump output, on a local disk (SQLite needs one) and writable by `APP_UID`. See [Application data](#application-data).
+
+   If `SATDUMP_OUTPUT` or `SATDS_DATA_PATH` is unset or the path doesn't exist, Compose refuses to start. It never mounts an empty directory in its place. Set `APP_UID`/`APP_GID` to a user that can read the SatDump files (default 1000).
 
 2. Build and start:
 
@@ -124,7 +127,7 @@ You need Docker with Compose v2.24 or newer, and SatDump running on the same hos
 ### What runs
 
 - `web` serves the UI and API. It reaches SatDump's status endpoint via `host.docker.internal` (the `host-gateway` mapping), which requires the host firewall to allow container traffic to port 8080.
-- `ingest` walks `/data/IMAGES`, `/data/L2`, `/data/EMWIN` and `/data/DCS` every `SATDS_POLL_SECONDS`, and writes derivatives and the index to the `satds-cache` volume. It is limited to 4 CPUs, 2 GB of memory and a low block-I/O weight, so the backfill doesn't starve the live SatDump decoder. A stop signal lets in-flight images finish (up to 20 s); anything left over is requeued.
+- `ingest` walks `/satdump/IMAGES`, `/satdump/L2`, `/satdump/EMWIN` and `/satdump/DCS` every `SATDS_POLL_SECONDS`, and writes derivatives and the index to `/data`. It is limited to 4 CPUs, 2 GB of memory and a low block-I/O weight, so the backfill doesn't starve the live SatDump decoder. A stop signal lets in-flight images finish (up to 20 s); anything left over is requeued.
 - Health checks: `web` uses `GET /healthz`. `ingest` uses `sat-datasite ingest-health`, which fails if no pass has completed in `SATDS_HEALTH_STALE_PASSES × SATDS_POLL_SECONDS`.
 
 ### Delete guard
@@ -266,14 +269,22 @@ prune: cutoff=2026-11-14T16:00:21Z removed scan_dirs=50 (files=412) flat_files=0
 
 An entry that can't be deleted is named in a warning, stays in the index, and is tried again the next day.
 
-Ingest refuses to start if retention is set and the data directory isn't writable, for example when it is mounted read-only.
+Ingest refuses to start if retention is set and the SatDump directory isn't writable, for example when it is mounted read-only.
 
-### Reset
+### Application data
 
-```sh
-docker compose down -v     # removes the index and derivatives volume; this never touches source data
-docker compose up -d       # rebuilds everything; page and image URLs stay the same
-```
+The data directory (`SATDS_DATA_PATH` on the host, `/data` in the containers) is permanent. It holds:
+
+- `index.sqlite3`, the index, with its `-wal` and `-shm` files while the app runs;
+- `derivatives/`, the thumbnails and display images.
+
+It stays as it is across restarts, upgrades and `docker compose down`, with or without `-v`. An image's index entry and derivatives are deleted only when its source file is deleted (by [retention](#retention) or by you) or replaced.
+
+**Don't run `git clean -fdx` in the project directory when the data is in `./data`.** Git ignores that directory, and `-x` deletes ignored files. `git clean -fd` leaves it alone.
+
+The app refuses to start when its data directory or database would be in SatDump's output. It can't see this when the data directory is in a subdirectory of the SatDump output on the host, because the containers mount the two separately, so keep them apart.
+
+To move the data, stop the stack, move the whole directory, change `SATDS_DATA_PATH` and start again.
 
 ## Measured on the reference station
 
@@ -282,7 +293,7 @@ These were measured on 2026-12-11: GOES-East HRIT through an RTL-SDR, with SatDu
 | Measure | Result |
 |---|---|
 | Full backfill | 28,563 products in 53 min (about 9 images/s), 0 errors, ingest peak memory about 0.5 GB |
-| Derivative cache | 6.0 GB (about 4% of source) |
+| Derivatives | 6.0 GB (about 4% of source) |
 | Full tree walk per pass | about 0.5 s |
 | New file → visible in API | 31–32 s (30 s settle interval + about 2 s processing) |
 
