@@ -69,6 +69,8 @@ A leftover `SATDS_CACHE_DIR` is ignored, like any unknown variable. It can't end
 
 Compose mounts `${SATDS_DATA_PATH:?...}` at `/data` with `create_host_path: false`, as it already does for `SATDUMP_OUTPUT`. Permanent data then has a visible place that the user chose, and no Docker command for volumes deletes it. A mistyped path stops Compose instead of starting an empty site.
 
+The directory is `./data` in the project directory, for the current deployment and as the value in `.env.example`. Compose resolves a relative path against the directory of `docker-compose.yml`. Git and the Docker build both ignore `data`.
+
 The user creates the directory, writable by `APP_UID`. The image still creates `/data` owned by the app user, for use without Compose.
 
 `.env` is also passed into the containers, so `SATDS_DATA_PATH` is visible there. It is not a setting, and `Settings` ignores it.
@@ -97,19 +99,20 @@ OpenSpec refuses a modified requirement that drops or retitles a scenario. So:
 - **[A missed rename reads or deletes in the wrong directory]** → D2's two steps, and the existing test that the SatDump directory is untouched. Prune also does nothing in a directory without `IMAGES/`.
 - **[An old configuration makes the app write into SatDump's archive]** → D3, checked before any write.
 - **[The new version starts before the files are in place, or with derivatives but no database]** → It would start a backfill, and in the second case delete the derivatives as orphans. The whole volume is copied while the stack is down, and the old volume is kept until the new deployment is confirmed.
+- **[`git clean -fdx` in the project directory deletes the permanent data]** → `./data` is ignored by git, and `-x` removes ignored files. The README and `AGENTS.md` warn against it; `git clean -fd`, without `-x`, leaves the directory alone.
 - **[The data directory is on a network filesystem]** → SQLite's WAL mode needs a local one. The README and `.env.example` say so.
 - **[The host data directory is inside the SatDump output on the host]** → The containers can't see this, because the two mounts look unrelated. The README and `.env.example` say to keep them apart. Prune only visits `IMAGES/`, `L2/` and `EMWIN/`, so it would not delete app data placed elsewhere in the SatDump output.
 - **[Compose commands fail in the project directory until `SATDS_DATA_PATH` is set]** → The deployment steps set it first. Running containers are not affected.
 
 ## Migration Plan
 
-1. Ask the user which host directory to use (`<data path>` below). Create it, owned by `APP_UID`, and set `SATDS_DATA_PATH` to it in `.env`.
+1. Create `data/` in the project directory, owned by `APP_UID`, and set `SATDS_DATA_PATH=./data` in `.env`.
 2. `docker compose build`, then `docker compose down`.
 3. Copy the volume's content as the app user, keeping file times:
 
    ```sh
    docker run --rm --entrypoint cp \
-     -v sat-datasite_satds-cache:/from:ro -v <data path>:/to \
+     -v sat-datasite_satds-cache:/from:ro -v "$PWD/data":/to \
      sat-datasite:latest -a /from/. /to/
    ```
 
